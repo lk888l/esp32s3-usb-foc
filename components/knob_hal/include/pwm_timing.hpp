@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include "sampling_timing.hpp"
 
@@ -27,28 +28,74 @@ constexpr uint32_t pwm_latch_delay_ticks(uint32_t phase, bool tez_pending, uint3
 constexpr uint32_t pwm_direct_latch_delay_ticks(uint32_t phase, uint32_t half_period) {
     return 2 * half_period - phase;
 }
-// The two useful conversions straddle consecutive TEZ events. A nonzero
-// command must preserve the carrier between them and the second TEZ latch.
-// Stage 2 begins less than the commit guard before that TEZ, so direct writes
-// become legal again only after it. Zero remains available for stop/recovery.
-constexpr bool pwm_command_deferred(bool adc_pending, unsigned adc_stage, bool zero_command) {
-    return !zero_command && adc_pending && adc_stage == 1;
+// The two useful conversions straddle consecutive TEZ events. Every
+// control update (including zero voltage) must preserve the carrier between
+// them. Stage 2 starts inside the commit guard. Emergency zeros bypass this
+// path through write_duty and are always eligible at the next safe TEP.
+constexpr bool pwm_pair_protected(bool adc_pending, unsigned adc_stage) {
+    return adc_pending && adc_stage == 1;
 }
 constexpr uint32_t pwm_staggered_latch_delay_ticks(uint32_t phase, uint32_t half_period,
         bool deferred) {
     return pwm_direct_latch_delay_ticks(phase, half_period) + (deferred ? 2 * half_period : 0);
 }
+constexpr bool pwm_all_low(const std::array<uint32_t, 3>& compare, uint32_t half_period) {
+    return compare[0] == half_period && compare[1] == half_period && compare[2] == half_period;
+}
+// A small, nonzero voltage can round to three all-low compares. Retain
+// the request's intent instead of inferring urgency from register values.
+enum class PendingPwm : uint8_t { none, scheduled, rest, force_low };
 enum class PwmQueuedAction { wait, apply, discard };
-// A predicted nonzero command belongs to exactly one future TEZ. If an ADC
-// slot slips a carrier, never apply its old angle prediction at a later TEZ.
-// Generations are at most two carriers apart; unsigned subtraction preserves
+// Normal rest cancels a stale scheduled command. Never re-arm a zero
+// that has already waited for an ADC pair, or supersede a stop.
+constexpr PendingPwm pwm_rest_request(PendingPwm pending, bool shadow_zero) {
+    if (pending == PendingPwm::force_low || pending == PendingPwm::rest) return pending;
+    return shadow_zero ? PendingPwm::none : PendingPwm::rest;
+}
+// A predicted command belongs to exactly one future TEZ. If an ADC slot
+// slips a carrier, never apply its old angle prediction at a later TEZ.
+// Generations are at most four carriers apart. Unsigned subtraction preserves
 // ordering across uint32_t wrap without implementation-defined signed casts.
 constexpr PwmQueuedAction pwm_queued_action(uint32_t next_latch_sequence, uint32_t target_sequence,
-        bool pair_protected, bool zero_command) {
-    if (zero_command) return PwmQueuedAction::apply;
+        bool pair_protected, PendingPwm pending) {
+    if (pending == PendingPwm::none) return PwmQueuedAction::discard;
+    if (pending == PendingPwm::force_low) return PwmQueuedAction::apply;
+    if (pending == PendingPwm::rest)
+        return pair_protected ? PwmQueuedAction::wait : PwmQueuedAction::apply;
     const uint32_t ahead = target_sequence - next_latch_sequence;
     if (ahead == 0) return pair_protected ? PwmQueuedAction::discard : PwmQueuedAction::apply;
     return ahead < 0x80000000U ? PwmQueuedAction::wait : PwmQueuedAction::discard;
+}
+// Allow one extra carrier for ordinary rest even when the ADC stalls.
+constexpr PendingPwm pwm_after_tep(PendingPwm pending, PwmQueuedAction action, bool on_time) {
+    if (action == PwmQueuedAction::discard || (action == PwmQueuedAction::apply && on_time))
+        return PendingPwm::none;
+    return pending == PendingPwm::rest ? PendingPwm::force_low : pending;
+}
+
+// 20 kHz / 5 kHz. The pre-START sequence precedes the first TEZ (+1).
+// The next current pair straddles +5 and +6. Queue for +7, exactly the
+// latch used by an update issued between those two readings. Its TEP can
+// load all three shadow values without masking the first ADC interrupt.
+struct CurrentPwmSchedule {
+    uint32_t latch;
+    float horizon_us;
+    // A late direct commit may still target the very same TEZ. Reuse a
+    // prepared duty only for that latch and within timestamp resolution.
+    constexpr bool matches_direct(uint32_t sequence, bool deferred, float horizon) const {
+        return latch == sequence + (deferred ? 2U : 1U) &&
+               horizon >= horizon_us - 2.f && horizon <= horizon_us + 2.f;
+    }
+    constexpr bool can_queue(uint32_t sequence, PendingPwm pending) const {
+        const uint32_t ahead = latch - sequence;
+        // ADC flush has completed (+3) and at least one whole carrier
+        // remains before the target. Never replace a forced shutdown.
+        return ahead >= 2 && ahead <= 4 && pending != PendingPwm::force_low;
+    }
+};
+constexpr CurrentPwmSchedule current_pwm_schedule(uint32_t before, int start_tick, unsigned skew_us) {
+    constexpr unsigned ticks_per_us = sampling_timing::resolution_hz / 1000000;
+    return {before + 7, 6 * 50.f - start_tick / float(ticks_per_us) - float(skew_us / 2)};
 }
 // Reject predictions if their TEZ service state changed while calculating
 // SVPWM, including ownership of the carrier between the useful ADC phases.

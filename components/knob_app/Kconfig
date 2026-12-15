@@ -5,7 +5,7 @@ choice KNOB_TRANSPORT
 config KNOB_CONSOLE_UART
     bool "DevKitC COM port (UART0 GPIO43/44, 115200)"
 config KNOB_CONSOLE_USB
-    bool "Native USB OTG CDC + HID mouse wheel (GPIO19/20)"
+    bool "Native USB OTG CDC + HID touchpad / mouse wheel (GPIO19/20)"
     help
         Connect to the board USB connector, not the COM/UART bridge.
         USB console logging alone does not receive SmartKnob commands.
@@ -90,15 +90,34 @@ config KNOB_BUS_DIVIDER_MILLI
         Correct for measured divider tolerance only after comparison with an
         external voltmeter. ADC conversion uses the chip's calibrated voltage.
 config KNOB_PHASE_RESISTANCE_MILLIOHM
-    int "Nominal phase resistance for current feedforward (milliohm, 0 = off)"
+    int "Manual phase resistance for feedforward (milliohm, 0 = no override)"
     range 0 20000
     default 0
     help
-        R * target current supplies the winding's resistive voltage immediately;
-        the PI corrects error and back-EMF. Leave this at 0 for the new 22008
-        motor until its phase resistance is measured. The previous 4500 value
-        was the approximate V/I ratio of the old 2804 with sense_gain=0.15 V/A.
-        Recheck after changing motor or sense gain. The voltage circle still applies.
+        Leave at zero to allow the EKF + 22008 feedforward mode. That mode
+        uses its own 8.3 ohm coefficient during operation. A nonzero value
+        sets the original fixed feedforward (including calibration) and
+        disables the 22008-specific feedforward. To disable both, use
+        zero and select one of the first three feedback modes below.
+choice KNOB_OBSERVER_DEFAULT
+    prompt "Power-on current feedback for the 22008"
+    depends on KNOB_PWM_20K65 && KNOB_CONTROL_5KHZ && KNOB_BUS_VOLTAGE_SENSE
+    default KNOB_OBSERVER_EKF_FF if KNOB_PHASE_RESISTANCE_MILLIOHM = 0
+    default KNOB_OBSERVER_RAW
+    help
+        Tuned on a seven-pole-pair 22008 with MT6701 and 0.15 V/A sensing.
+        Use raw for other motors until the model has been identified.
+        The observer command changes this selection in RAM while idle.
+config KNOB_OBSERVER_RAW
+    bool "Raw current PI"
+config KNOB_OBSERVER_SHADOW
+    bool "Raw current PI with parallel EKF telemetry"
+config KNOB_OBSERVER_EKF
+    bool "EKF proportional feedback with measured-current integral"
+config KNOB_OBSERVER_EKF_FF
+    bool "EKF feedback with 22008 winding feedforward"
+    depends on KNOB_PHASE_RESISTANCE_MILLIOHM = 0
+endchoice
 config KNOB_HOST_LEASE_MS
     int "Host command lease (ms, 0 = standalone operation)"
     range 0 60000
@@ -121,10 +140,19 @@ config KNOB_DIAGNOSTICS
         Builds an idle test task and explicit diagnose/read commands. Each test
         uses the normal current regulator, records on-board samples, stops and
         restores the prior configuration. Never starts a test at boot.
+config KNOB_CURRENT_TRACE
+    bool "Capture ADC/PWM history for current observer identification"
+    depends on KNOB_DIAGNOSTICS && KNOB_PWM_20K65 && KNOB_CONTROL_5KHZ && KNOB_BUS_VOLTAGE_SENSE
+    default n
+    help
+        Adds current_trace rows to diagnostic_read and enables the explicit
+        bounded d-axis step profile. Uses a smaller trace to leave heap for USB.
 config KNOB_DIAGNOSTIC_CAPACITY
     int "Diagnostic trace sample capacity"
     depends on KNOB_DIAGNOSTICS
+    range 512 640 if KNOB_CURRENT_TRACE
     range 256 2048
+    default 512 if KNOB_CURRENT_TRACE
     default 1024
     help
         Reserves enough internal heap for TinyUSB and complete JSON replies.

@@ -95,16 +95,25 @@ struct Calibration {
     float electrical_zero = 0;
 };
 const char* validate(const Config& config);
-bool valid_calibration(const Calibration& calibration);
+KNOB_IRAM bool valid_calibration(const Calibration& calibration);
 KNOB_IRAM float wrap(float angle);
 KNOB_IRAM float wrap_signed(float angle);
 struct Dq { float d = 0, q = 0; };
+struct ParkFrame {
+    float c, s;
+    KNOB_IRAM Dq project(float alpha, float beta) const {
+        return {alpha * c + beta * s, -alpha * s + beta * c};
+    }
+};
+KNOB_IRAM ParkFrame park_frame(float angle);
+KNOB_IRAM Dq park(const std::array<float, 3>& current, ParkFrame frame);
 KNOB_IRAM Dq park(const std::array<float, 3>& current, float angle);
 KNOB_IRAM float phase_current(float sense_volts, float offset_volts, float gain);
 KNOB_IRAM std::array<float, 3> svpwm(Dq voltage, float angle, float bus_voltage);
 class Pi {
 public:
     KNOB_IRAM float step(float error, float dt, float kp, float ki, float limit, float feedforward = 0);
+    KNOB_IRAM void unwind(float signed_voltage);
     void reset() { integral_ = 0; }
 private:
     float integral_ = 0;
@@ -113,6 +122,7 @@ class CurrentLoop {
 public:
     KNOB_IRAM Dq step(Dq error, float dt, float kp, float ki, float voltage_limit, Dq feedforward = {});
     void reset() { d_.reset(); q_.reset(); }
+    KNOB_IRAM void unwind_emf(float signed_voltage) { q_.unwind(signed_voltage); }
 private:
     Pi d_, q_;
 };
@@ -144,14 +154,22 @@ public:
     float angle() const { return continuous_; }
     float velocity() const { return velocity_; }
     float haptic_velocity() const { return haptic_velocity_; }
+    float sample_velocity() const { return sample_velocity_; }
+    float detent_speed() const { return detent_speed_; }
+    float reversal_speed() const { return reversal_speed_; }
+    float positive_speed() const { return positive_; }
+    float negative_speed() const { return negative_; }
+    float damping_velocity() const { return damping_velocity_; }
     // Predict directly from the latest continuous angle and fast velocity.
-    // No extra position smoothing or detent-specific velocity path.
     KNOB_IRAM float haptic_angle(float horizon = 0) const;
     float wrapped_angle() const { return previous_; }
 private:
     bool ready_ = false;
     int32_t turns_ = 0;
     float previous_ = 0, continuous_ = 0, velocity_ = 0, haptic_velocity_ = 0;
+    float sample_velocity_ = 0, detent_speed_ = 0;
+    float positive_ = 0, negative_ = 0, reversal_speed_ = 0;
+    float damping_velocity_ = 0;
 };
 class SettlingMonitor {
 public:
@@ -180,23 +198,70 @@ public:
     KNOB_IRAM float step(float requested, float velocity, float current_limit, float dt);
     float scale() const { return scale_; }
     bool paused() const { return paused_; }
+    // Evaluated before the step that starts restoring torque.
+    KNOB_IRAM bool resuming(float velocity, float dt) const;
     bool limited() const { return scale_ < 1; }
 private:
     float scale_ = 1, quiet_s_ = 0;
     bool paused_ = false;
 };
+// Runtime limits for the fast winding feedforward path. Never persist these
+// over user settings or apply them to calibration or free rotation.
+struct DetentResponse {
+    float damping_floor = 0;
+    float current_limit = max_motor_current;
+    float center_strength = 0;
+    float velocity_lead = 0;
+    float strength_limit = max_haptic_strength;
+    float return_scale = 1;
+    float angle_lead = 0;
+    float capture = 1;
+    bool shaped = false;
+    float spring_limit = max_motor_current;
+    float ripple_reduction = 0;
+    float ripple_damping = 0;
+    float positive_speed = 0, negative_speed = 0;
+    KNOB_IRAM float damping_correction() const { return damping_floor * velocity_lead; }
+};
+// Only the attraction into a new detent ramps. Damping, clicks and
+// current protection take effect on the very first sample.
+class DetentCapture {
+public:
+    void reset() { *this = {}; }
+    KNOB_IRAM void update(DetentResponse& response, bool crossed, float dt, bool centered = false);
+    KNOB_IRAM float stabilize(float request, const DetentResponse& response, float dt);
+    float strength_limit() const { return derated_ ? 20.f : max_haptic_strength; }
+    // Only for a fully muted endstop at speed recovery. Retain the
+    // remaining wall deflection and the center modulo a mechanical turn.
+    KNOB_IRAM float release_turns(float angle, float& center, bool at_positive_stop, bool at_negative_stop);
+private:
+    float fraction_ = 1, average_ = 0;
+    bool derated_ = false;
+};
+KNOB_IRAM DetentResponse winding_detent_response(float strength, float limit,
+                                                float detent_speed, float velocity_fast, float damping_velocity,
+                                                float reversal_speed = 0, float width = pi);
 // Shared original-detent force law, independent of mode geometry and storage.
-KNOB_IRAM float detent_current(float error, float velocity, float width, float strength, float damping);
+KNOB_IRAM float detent_current(float error, float velocity, float width, float strength, float damping,
+                              const DetentResponse& response = {});
+KNOB_IRAM float endstop_current(float error, float velocity, float width, float stiffness, float damping,
+                               float inner_damping, const DetentResponse& response);
 KNOB_IRAM float limit_haptic_current(float requested, float velocity, float limit, bool elastic);
 class Haptics {
 public:
-    void reset(float angle, int position = 0) { center_ = angle; origin_ = angle; position_ = position; }
+    void reset(float angle, int position = 0) {
+        center_ = angle; origin_ = angle; position_ = position; capture_.reset();
+    }
     // Tuning retains the center; same-mode geometry retains the logical count.
     void reconfigure(const Config& previous, const Config& next, float angle);
-    KNOB_IRAM float step(const Config& config, float angle, float velocity);
+    KNOB_IRAM float release_endstop(const Config& config, float angle);
+    KNOB_IRAM float step(const Config& config, float angle, float velocity,
+                         DetentResponse response = {}, float dt = .0002f);
     int position() const { return position_; }
+    float detent_strength_limit() const { return capture_.strength_limit(); }
     float sub_position(const Config& config, float angle) const { return (angle - center_) / config.width; }
 private:
+    DetentCapture capture_;
     float center_ = 0, origin_ = 0;
     int position_ = 0;
 };

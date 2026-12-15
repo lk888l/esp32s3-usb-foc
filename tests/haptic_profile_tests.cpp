@@ -249,6 +249,279 @@ static void high_strength_preserves_geometry_and_current_limit() {
                 }
 }
 
+static void fast_winding_detents() {
+    Config c;
+    c.current_limit = .8f;
+    c.strength = 20;
+    c.damping = .003f;
+    Haptics h;
+    const auto stationary = winding_detent_response(c.strength, c.current_limit, 0, 0, 0);
+    assert(near(stationary.current_limit, c.current_limit));
+    assert(near(stationary.strength_limit, max_haptic_strength, .0001f));
+    assert(h.step(c, 0, 0, stationary) == 0);
+    // A narrower, softer central ramp must not flatten the outer spring.
+    constexpr float degree = pi / 180;
+    assert(h.step(c, .1f * degree, 0, stationary) == 0);
+    assert(near(h.step(c, degree, 0, stationary), -3.5f * .8f * degree));
+    assert(near(h.step(c, 2 * degree, 0, stationary), -20 * degree));
+    assert(near(h.step(c, 2 * degree, 0), -20 * degree));
+    c.strength = 0;
+    assert(near(h.step(c, degree, 1, stationary), -c.damping));
+    c.strength = 20;
+    for (float sign : {-1.f, 1.f}) {
+        const auto gentle = winding_detent_response(c.strength, c.current_limit, 2 * sign, 2 * sign, 2 * sign);
+        assert(near(h.step(c, .45f * sign * c.width, 2 * sign, gentle), -sign * c.current_limit));
+        assert(near(h.step(c, 0, 2 * sign, gentle), -sign * 2 * gentle.damping_floor));
+        c.damping = .03f;
+        assert(near(h.step(c, 0, 2 * sign, gentle), -sign * 2 * c.damping));
+        c.damping = .003f;
+        for (float limit : {.1f, .35f, .8f, max_motor_current}) {
+            float previous = limit;
+            for (int n = 0; n <= 600; ++n) {
+                const float speed = n * .1f * sign;
+                const auto accel = winding_detent_response(c.strength, limit, 0, speed, speed);
+                const auto brake = winding_detent_response(c.strength, limit, speed, 0, 0);
+                assert(near(accel.current_limit, brake.current_limit));
+                assert(accel.strength_limit >= 24);
+                assert(accel.damping_floor >= .006f && accel.damping_floor <= .01501f);
+                assert(accel.current_limit <= previous + 1e-6f);
+                if (n <= 50) assert(near(accel.current_limit, limit));
+                if (n == 150) assert(near(accel.current_limit, std::min(.35f, limit)));
+                if (n >= 230) assert(near(accel.current_limit, std::min(.22f, limit)));
+                previous = accel.current_limit;
+            }
+        }
+        // Crossing, coasting while muted and reversing should advance the
+        // same lattice with or without the winding response.
+        Haptics baseline, guarded;
+        HapticSpeedLimiter speed_gate;
+        float angle = 0;
+        for (float speed : {30.f, 55.f, -26.f, 0.f}) {
+            const float velocity = sign * speed;
+            const auto response = winding_detent_response(c.strength, c.current_limit, velocity, velocity, velocity);
+            for (int n = 0; n < 3000; ++n) {
+                if (n % 2 == 0) angle += velocity * .0004f;
+                baseline.step(c, angle, velocity);
+                const float request = guarded.step(c, angle, velocity, response);
+                assert(guarded.position() == baseline.position());
+                assert(near(guarded.sub_position(c, angle), baseline.sub_position(c, angle)));
+                assert(std::abs(request) <= response.current_limit);
+                if (std::abs(speed) >= 25) assert(request * velocity <= 0);
+                speed_gate.step(request, velocity, c.current_limit, .0002f);
+            }
+            if (speed == 55 || speed == -26) assert(speed_gate.paused() && speed_gate.scale() == 0);
+        }
+        assert(!speed_gate.paused() && speed_gate.scale() == 1);
+    }
+    // Fast impacts must not bypass the envelope through a spring or endstop.
+    const auto fast = winding_detent_response(20, .8f, 30, 30, 30);
+    for (Mode mode : {Mode::free, Mode::spring, Mode::bounded}) {
+        c.mode = mode;
+        c.max_position = 0; c.min_position = -1;
+        h.reset(0);
+        if (mode == Mode::free) assert(near(h.step(c, .05f, 30, fast), h.step(c, .05f, 30)));
+        else assert(near(h.step(c, .05f, 30, fast), -.22f));
+    }
+}
+
+static void fast_reversal_in_one_detent() {
+    // Unloaded 22008, approximately 90 Hz, +/- 0.05 rad. A signed low-pass
+    // velocity alone crosses zero twice a cycle and can restore full current.
+    AngleTracker encoder;
+    Haptics h;
+    Config c;
+    c.strength = 100; c.current_limit = .8f;
+    constexpr float dt = .0004f;
+    int reversals = 0;
+    for (int i = 0; i < 400; ++i) {
+        const float angle = .05f * std::sin(90 * tau * i * dt);
+        assert(encoder.update(wrap(angle), dt));
+        const float v = encoder.haptic_velocity();
+        const auto response = winding_detent_response(c.strength, c.current_limit,
+            encoder.detent_speed(), v, encoder.sample_velocity());
+        const float target = h.step(c, encoder.angle(), v, response);
+        assert(h.position() == 0);
+        if (i < 25) continue;
+        if (std::abs(v) < 5 && std::abs(encoder.velocity()) < 5) ++reversals;
+        assert(encoder.detent_speed() >= 15);
+        assert(near(response.strength_limit, 24));
+        assert(std::abs(target) <= .35001f);
+        assert(std::abs(response.damping_correction()) <= .06001f);
+    }
+    assert(reversals > 5);
+    for (int n = 0; n < 600; ++n) assert(encoder.update(0, dt));
+    const auto still = winding_detent_response(c.strength, c.current_limit,
+        encoder.detent_speed(), encoder.haptic_velocity(), encoder.sample_velocity());
+    assert(near(still.current_limit, c.current_limit));
+    assert(still.strength_limit >= c.strength);
+    assert(near(h.step(c, 2 * pi / 180, 0, still), -.8f));
+    encoder.reset();
+    assert(encoder.detent_speed() == 0 && encoder.sample_velocity() == 0);
+}
+
+static void guarded_detent_response() {
+    const float dt = .0002f;
+    Config c;
+    Haptics h;
+    c.strength = 20;
+    c.snap = .55f;
+    c.current_limit = .8f;
+    const auto pitch = pi / 180.f;
+    const auto fine = winding_detent_response(60, .5f, 0, 0, 0, 0, pitch);
+    const auto coarse = winding_detent_response(60, .5f, 0, 0, 0, 0, 10 * pitch);
+    assert(fine.strength_limit > 0 && fine.strength_limit < 60 && coarse.strength_limit >= 60);
+    for (float sign : {-1.f, 1.f}) {
+        h.reset(0);
+        auto r = winding_detent_response(c.strength, .5f, 2, 2 * sign, 2 * sign);
+        r.angle_lead = .02f * sign * c.width;
+        h.step(c, sign * c.width * .56f, 2 * sign, r, dt);
+        assert(h.position() == 0);
+        r.angle_lead = 0;
+        const auto first = h.step(c, sign * c.width * .56f, 2 * sign, r, dt);
+        assert(h.position() == sign && near(first, -2 * sign * r.damping_floor));
+        r.spring_limit = .45f;
+        const float offset = sign * .5f * c.width;
+        const auto outward = sign * detent_current(offset, 2 * sign, c.width, c.strength, c.damping, r);
+        const auto returning = sign * detent_current(offset, -2 * sign, c.width, c.strength, c.damping, r);
+        assert(outward < -.45f && returning > -.45f);
+        assert(near(endstop_current(.03f, 3, c.width, 0, 0, .01f, r), 0));
+    }
+    AngleTracker tracker;
+    assert(tracker.update(0, .0004f));
+    for (int n = 0; n < 100; ++n) assert(tracker.update(.001f * (n + 1), .0004f));
+    assert(tracker.reversal_speed() == 0);
+    for (int n = 0; n < 8; ++n) assert(tracker.update(.1f - .001f * (n + 1), .0004f));
+    assert(tracker.reversal_speed() > 2);
+    auto rev = winding_detent_response(60, .5f, tracker.detent_speed(), tracker.haptic_velocity(),
+        tracker.damping_velocity(), tracker.reversal_speed(), pitch);
+    assert(rev.strength_limit < fine.strength_limit);
+    for (int n = 0; n < 2000; ++n) assert(tracker.update(.092f, .0004f));
+    assert(tracker.detent_speed() < .00001f && tracker.reversal_speed() < .00001f);
+}
+static void muted_endstop_release() {
+    constexpr float dt = .0002f;
+    for (int sign : {-1, 1}) {
+        HapticSpeedLimiter gate;
+        for (int i = 0; i < 200; ++i) {
+            assert(!gate.resuming(sign * 50, dt));
+            gate.step(.25f, sign * 50, .5f, dt);
+        }
+        assert(gate.paused() && gate.scale() == 0);
+        for (int i = 0; i < 120; ++i) {
+            assert(!gate.resuming(0, dt));
+            gate.step(.25f, 0, .5f, dt);
+        }
+        gate.step(.25f, sign * 6, .5f, dt);
+        int transitions = 0;
+        for (int i = 0; i < 300; ++i) {
+            const bool ready = gate.resuming(0, dt);
+            const bool before = gate.paused();
+            const float command = gate.step(.25f, 0, .5f, dt);
+            assert(ready == (before && !gate.paused()));
+            if (ready) {
+                assert(i >= 149 && command > 0 && command < .001f);
+                ++transitions;
+            }
+        }
+        assert(transitions == 1);
+        Config c;
+        c.mode = Mode::bounded;
+        const int endpoint = sign > 0 ? c.max_position : c.min_position;
+        Haptics h;
+        h.reset(.125f, endpoint);
+        const float far = .125f + sign * (3 * tau + .053f);
+        assert(h.release_endstop(c, far) == 3);
+        assert(h.position() == endpoint);
+        assert(near(h.sub_position(c, far) * c.width, sign * .053f));
+        assert(h.release_endstop(c, far) == 0);
+        h.reset(0, endpoint);
+        for (auto m : {Mode::spring, Mode::free, Mode::detents}) {
+            c.mode = m;
+            assert(h.release_endstop(c, far) == 0);
+        }
+    }
+}
+static void terminal_detent_stiffness() {
+    auto response = winding_detent_response(5, .5f, 0, 0, 0, 0, pi / 3);
+    for (float sign : {-1.f, 1.f}) {
+        auto wall = [&](float x, float k, float pitch) {
+            return -sign * endstop_current(sign*x, 0, pitch, k, .04f, .003f, response);
+        };
+        assert(near(wall(.003f, 8, pi/3), .0075f));
+        assert(near(wall(.003f, 1.5f, pi/3), .0045f));
+        assert(near(wall(.018f, 8, pi/3), .144f));
+        assert(near(wall(.004f, 8, pi/180), .032f));
+        float last = 0;
+        for (int j = 1; j <= 300; ++j) {
+            const float x = j * .0001f;
+            const float force = wall(x, 8, pi/3);
+            assert(force >= last && force <= 8*x + 1e-6f && force-last < .002f);
+            last = force;
+        }
+        response.center_strength = 0;
+        assert(near(wall(.003f, 8, pi/3), .024f));
+        response.center_strength = 1.25f;
+    }
+}
+static void capture_cannot_hold_a_reversed_or_zero_request() {
+    DetentCapture capture;
+    DetentResponse r;
+    r.shaped = true;
+    r.ripple_reduction = .88f;
+    constexpr float dt = .0002f;
+    for (float sign : {-1.f, 1.f}) {
+        for (int i = 0; i < 2000; ++i) capture.stabilize(sign * .08f, r, dt);
+        for (float value : {.005f, 0.f, -.001f, -.05f, -.1f, -.2f}) {
+            const float x = capture.stabilize(sign * value, r, dt);
+            assert(std::abs(x - sign * value) <= .04001f);
+            assert(value == 0 ? x == 0 : x * sign * value > 0);
+        }
+        capture.update(r, true, dt);
+        assert(r.capture == 0);
+        assert(std::abs(capture.stabilize(.01f, r, dt)) < .002f);
+        capture.reset();
+        capture.update(r, false, dt);
+        assert(r.capture == 1);
+    }
+}
+static void sustained_load_reversal() {
+    constexpr float dt = .0002f, pitch = pi / 18;
+    for (float s : {-1.f, 1.f}) {
+        auto low = winding_detent_response(20, .5f, 2, s, s, 2, pitch);
+        const auto fast = winding_detent_response(20, .5f, 9, s, s, 2.5f, pitch);
+        const auto fine = winding_detent_response(60, .5f, 2, s, s, 2, pi / 180);
+        assert(near(low.strength_limit, 20) && fast.strength_limit < 6 && fine.strength_limit < 7);
+        DetentCapture capture;
+        auto high = winding_detent_response(100, .5f, 0, 0, 0, 0, pitch);
+        capture.update(high, false, dt);
+        assert(high.strength_limit >= 100);
+        capture.update(low, false, dt);
+        capture.update(high, false, dt);
+        assert(near(high.strength_limit, 20));
+        auto fresh = winding_detent_response(100, .5f, 0, 0, 0, 0, pitch);
+        capture.update(fresh, false, dt, true);
+        assert(fresh.strength_limit >= 100);
+        // Avoid a new kick while velocity is briefly zero but the grip
+        // remains off center. A departure from rest keeps the full spring.
+        auto returning = fresh;
+        returning.positive_speed = s > 0 ? 6.f : 0.f;
+        returning.negative_speed = s < 0 ? 6.f : 0.f;
+        assert(near(detent_current(-s * .07f, 0, pitch, 20, .003f, returning), s * .22f));
+        assert(near(detent_current(-s * .07f, 0, pitch, 20, .003f, fresh), s * .5f));
+        low.ripple_damping = 0;
+        float held = 0;
+        for (int i = 0; i < 1500; ++i) held = capture.stabilize(s * .36f, low, dt);
+        assert(near(held, s * .36f));
+        for (float correction : {-.14f, .14f}) {
+            low.ripple_damping = correction;
+            for (float y : {-.001f, .001f, -.22f, .22f, 0.f}) {
+                const float u = capture.stabilize(s * y, low, dt);
+                assert(y == 0 ? u == 0 : u * y * s > 0);
+                assert(std::abs(u) <= 3 * std::abs(y) && std::abs(u) >= .119f * std::abs(y));
+            }
+        }
+    }
+}
 static void quiet_output_and_immediate_targets() {
     Config elastic; elastic.mode = Mode::spring; elastic.damping = .003f;
     Haptics spring; spring.reset(0);
@@ -282,6 +555,13 @@ int main() {
     assist_limits_and_current_range();
     quantized_slow_motion_pipeline();
     high_strength_preserves_geometry_and_current_limit();
+    fast_winding_detents();
+    fast_reversal_in_one_detent();
+    guarded_detent_response();
+    muted_endstop_release();
+    terminal_detent_stiffness();
+    capture_cannot_hold_a_reversed_or_zero_request();
+    sustained_load_reversal();
     quiet_output_and_immediate_targets();
     std::cout << "PASS: center-based detent snap, strict multi-step thresholds, hysteresis, continuous ramps, damping, passive detents, endstops and immediate current targets.\n";
 }

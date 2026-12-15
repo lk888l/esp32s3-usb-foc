@@ -46,7 +46,7 @@ constexpr float calibration_maximum_current = .25f;
 constexpr float calibration_minimum_voltage = .05f;
 constexpr float calibration_maximum_voltage = 3.0f;
 
-inline bool valid_calibration_quality(const CalibrationQuality& quality) {
+KNOB_IRAM inline bool valid_calibration_quality(const CalibrationQuality& quality) {
     const auto within = [](float value, float minimum, float maximum) {
         return std::isfinite(value) && value >= minimum && value <= maximum;
     };

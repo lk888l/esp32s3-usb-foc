@@ -2,10 +2,11 @@
 #include "sdkconfig.h"
 #include "control.hpp"
 #include "pwm_timing.hpp"
+#include "adc_voltage.hpp"
 #include "encoder.hpp"
 #include "driver/mcpwm_prelude.h"
 #include "esp_adc/adc_continuous.h"
-#include "esp_adc/adc_cali.h"
+
 #include "esp_intr_alloc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -74,14 +75,16 @@ public:
     esp_err_t read_encoder(EncoderSample& sample);
     void set_encoder_task(TaskHandle_t task) { encoder_task_.store(task); }
     IRAM_ATTR esp_err_t write_duty(const std::array<float, 3>& duty);
+    // Only the normal, stationary haptic state. Stop and recovery use write_duty.
+    IRAM_ATTR esp_err_t write_rest();
     IRAM_ATTR esp_err_t write_voltage(Dq voltage, float sample_electrical_angle,
-        float electrical_velocity, int64_t sample_timestamp_us, float bus_voltage,
-        std::array<float, 3>& duty, float& apply_delay_us);
+        float electrical_velocity, const RawSample& sample, float bus_voltage,
+        std::array<float, 3>& duty, float& apply_delay_us, bool fixed_latch);
     IRAM_ATTR void enable(bool enabled);
-    IRAM_ATTR RawSample sample();
+    IRAM_ATTR void sample(RawSample& out);
     IRAM_ATTR RawSample trip_sample();
     IRAM_ATTR float volts(unsigned phase, int raw) const;
-    void set_trip(const std::array<float, 3>& zero, float gain, float amperes);
+    IRAM_ATTR void set_trip(const std::array<float, 3>& zero, float gain, float amperes);
     void reset_trip();
     int trip() const { return trip_.load(); }
     float peak_duty() const { return 1.0f - static_cast<float>(minimum_compare_.load()) / half_period; }
@@ -107,8 +110,8 @@ private:
     bool adc_started_ = false, adc_pending_ = false;
     bool adc_desynchronized_ = false;
     RawSample pending_sample_{};
-    adc_cali_handle_t cali_[3]{};
-    std::array<std::array<uint16_t, 4096>, 3> millivolts_{};
+    // ESP32-S3 ADC1 has one factory curve for all channels at this attenuation.
+    AdcVoltageLut microvolts_{};
     mcpwm_timer_handle_t timer_ = nullptr;
     mcpwm_oper_handle_t operators_[3]{};
     mcpwm_cmpr_handle_t comparators_[3]{};
@@ -142,7 +145,7 @@ private:
     unsigned adc_requested_stage_ = 0;
     int64_t adc_last_start_us_ = 0;
     bool timer_enabled_ = false, timer_running_ = false;
-    bool duty_pending_ = true;
+    PendingPwm pending_kind_ = PendingPwm::force_low;
     const char* failed_operation_ = "none";
     int initialization_error_ = 0;
 };

@@ -18,6 +18,8 @@ from knobctl import Knob
 
 METHOD = "bidirectional_v1"
 BUSY_STATES = ("offsets", "align", "sweep", "settle")
+# The firmware compares against the IEEE 754 single-precision value 0.20f.
+MAX_VERIFICATION_ERROR = 0.20000000298023224
 
 
 def require(condition, message):
@@ -102,6 +104,24 @@ def require_verified_quality(snapshot):
             "Accepted calibration quality lacks complete scans or six independent verification points")
     require(quality.get("phase_check_passed") is True, "Accepted calibration phase check did not pass")
     return quality
+
+
+def require_verification_evidence(report, accepted):
+    """Cross-check the six signed residuals when the firmware supplies them."""
+    if "verification_errors" not in report:  # Older bidirectional_v1 firmware.
+        return
+    errors = report["verification_errors"]
+    require(isinstance(errors, list) and len(errors) == 6,
+            "Expected six signed verification errors")
+    require(all(type(value) in (int, float) and math.isfinite(value)
+                and abs(value) <= MAX_VERIFICATION_ERROR for value in errors),
+            "Invalid or excessive independent verification error")
+    peak = max(map(abs, errors))
+    for name, source in (("report", report), ("accepted quality", accepted)):
+        maximum = source.get("verification_max")
+        require(type(maximum) in (int, float) and 0 <= maximum <= MAX_VERIFICATION_ERROR
+                and math.isclose(maximum, peak, abs_tol=1e-7),
+                f"Verification maximum in {name} disagrees with the six errors")
 
 
 def run_check(args):
@@ -233,6 +253,7 @@ def run_check(args):
                         require(quality.get("verification_points") == 6,
                                 "Calibration did not complete six independent verification points")
                         accepted_quality = require_verified_quality(snapshot)
+                        require_verification_evidence(quality, accepted_quality)
                         expected_calibration = snapshot["calibration"].copy()
                         expected_quality = copy.deepcopy(accepted_quality)
                         completed.append(expected_calibration)

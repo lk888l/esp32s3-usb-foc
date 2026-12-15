@@ -1,6 +1,79 @@
 # SmartKnob USB 协议 v1
 
-当前固件为 **`dma-v23-live-tuning`**，协议仍为 v1，沿用 `20k65_sampling`、20 kHz PWM 和 5 kHz 控制。2026-11-05 的 5 kHz / 90% 与 10 kHz / 85% 占空比实验已按用户要求回滚，详见[实验与最终恢复记录](duty90-20261105.md)。采样检查工具按设备 `control_nominal_hz` 的 98% 设置默认有效频率门槛，并验证实际锁存 duty；失败后停止后续电流阶梯。
+当前固件为 **`dma-v31-capture`**，协议仍为 v1，沿用 `20k65_sampling`、20 kHz PWM 和 5 kHz 控制。保留[校准过程及逐点复核数据](#校准请求与质量结果)、[双指滚动和鼠标回退](usb-wheel.md)。2026-11-05 的占空比实验已回滚，详见[实验与最终恢复记录](duty90-20261105.md)。采样检查工具按设备 `control_nominal_hz` 的 98% 设置默认有效频率门槛，并验证实际锁存 duty，失败后停止后续电流阶梯。
+
+## v31 换挡与电流观测
+
+协议版本和设置布局不变。以下字段为可选扩展，旧版上位机仍可使用基础状态。以下手感改动作用于默认 `ekf_ff` 路径，原始模式 `raw` 和 `shadow` 仍可用来做对照。
+
+- 普通挡位用最新实际角度确认越过 `snap`，预测角仍用于力矩。确认后约 1.8 ms 内逐渐建立新挡吸力，阻尼和配置的换挡点击立即参与。跟踪正负两个方向的近期速度峰值，反复换向时限制回拉。末挡中心附近同时平滑切换阻尼和弹力。带挡位的末端在最内侧将端止刚度限制在 2.5 A/rad，向外平滑恢复，在 1° 和挡距 20% 两者的较小值处回到设定值。独立弹簧和无挡位的墙保留各自的刚度。
+- 对低速、小幅往复运动，以 24 ms 均值区分保持力与交变力。按正负两个方向的速度峰值平滑衰减交变分量，单独保留速度阻尼，并在电流观测完全跟踪时利用上一拍折返后的 q 轴目标补偿力矩延迟。该项不能把零请求变为非零，不能改变请求的方向，换挡后重新建立均值。点击和摩擦在此之后叠加，最终仍服从电流限制。
+- 挡距不小于 3° 时，低速小幅换向保留普通强挡的 20 A/rad 斜率上限。若用户设置的刚度更高，检测到重复换向时会暂时限制到 20 A/rad 或更低，在进入内圈并平稳后或切换挡位时重新评估。1° 及更窄的挡距最高为 12 A/rad。`detent_limits.strength_limit` 包含当前的动态限制，未改写保存值。
+- 宽挡回拉在离中心大于 0.1 rad 时可逐渐增加吸力。回拉电流上限从 0.22 A 平滑升至 0.315 A，到达 0.25 rad 时完成过渡。越过末端时的回拉另有 0.105 A 限幅。这些值还受到转速、可用电压、模式和用户限流约束。
+- 机械速度绝对值达到 40 rad/s 后进入暂停。只有力反馈已经完全静音、速度绝对值连续 30 ms 不超过 5 rad/s、仍在有界模式末端且向外越界至少一整圈时，才从端点误差中消去越界的整圈。剩余不足一圈的误差仍会回拉。此操作不增减逻辑挡号，不重置编码器累计角和 USB 位移。独立弹簧与无界模式不受影响。`endstop_released_turns` 是本次使能期间累计消去的整圈数，非零时返回，下一次进入 active 清零。
+- `detent_limits.speed` 和新增的 `reversal_speed` 分别是两个方向峰值中的较大值与较小值，单位 rad/s。峰值以约 30 ms 的时间常数衰减。`current_limit` 是速度衰减和实测电流折返前的运行上限，新增 `spring_limit` 是弹力分量在回程修正及模式倍率之前的上限，单位 A。以有效输出电压除以 8.3 Ω 为基准，分别最多取 96% 和 90%，并服从用户电流上限。两项会随速度进一步收紧。对象描述挡位计算的上界，实际目标见 `target`。自由转动、FR-L、校准和诊断激励有独立控制路径。
+- `fault_motion` 增加停机前最后可信的 `recent_speed`、`reversal_speed`（rad/s）和机械坐标系 `target`（A）。`fault_magnet` 是故障帧状态，`magnet` 是当前状态。仅对 CRC 通过的 MT6701 帧，位 3 表示失跟，位 2 表示按压，最低两位为 0、1、2、3 时分别表示场强正常、偏强、偏弱、保留。`fault_magnet=8` 表示失跟且该帧没有场强报警，单凭它无法测出气隙。参见[MT6701 手册第 26 页](https://www.magntek.com.cn/upload/pdf/202407/MT6701_Rev.1.8.pdf#page=26)。
+- `offset_noise_a`、`offset_sem_a`、`offset_drift_a` 是每次使能或校准时在三相全低、转子静止条件下采得的 A、B、C 三相统计量，单位 A。每相采满四个连续窗口，每个窗口 128 点。漂移取各窗口均值差减去该对均值差的 3 倍标准误后剩余的最大正值。超过 20 mA 仍会锁存 `offset_mean_drift`。采样中止时未集满的相可能为占位零值，`offsets` 仍可能是上次成功结果。
+- 在运行观测器的模式下，静止低电压时按实际激励调整预测不确定性。`x` 取两次采样所用最大线电压与 0.6 V 之比、电角速度绝对值与 15 rad/s 之比中的较大值，上限为 1。每个 50 µs 载波的过程噪声方差为 `(2 mA)² + x × [(5 mA)² − (2 mA)²]`。低速扰动电压估计增益从 0.08 增至 0.20 V/A，更高转速时可升至 0.50 V/A。一次采样的线电压达到 0.6 V 即恢复正常方差，不使用目标电流作测量。采样偏差、校准和保护继续查看原始读数。
+- 观测器在两次真实 ADC 相采样上分别更新。只有连续且可信的两相校正才参与辅助估计。跨越缺帧或载波序号断点时重建状态。仅 `ekf_ff` 对目标阶跃增加每轴至多 0.45 V 的三拍瞬态前馈，失去完整跟踪时暂停该项。快速减速时加快释放原方向的反电动势补偿，并且只减少同向的 q 轴积分量，每周期最多减少 25 mV。原始测量、硬件限流、软件过流检查和校准数据保持不变。
+- `ekf_ff` 在整对观测拒绝（`mismatch`）后，含该拍在内的三个控制周期（0.6 ms）将比例校正矢量限制到最多 50 mV，覆盖拒绝、重建和首次校正。连续拒绝时从最近一次重新计时。用该拍实际参与比例反馈的读数或估计值计算，绕组前馈的目标延迟补偿使用同一增益。`R × I`、实测积分、折返和过流检查保留。低速保持时始终服从更严格的限制或关断。该项也覆盖诊断镜像的 d 轴阶跃。缺帧、观测无效、停机、退出反馈或切换配置时清除旧状态。
+- `ekf_ff` 的低速保持策略更严格。低激励下整对拒绝、连续十帧低速小请求后发生拒绝，或未获得有效估计且实测电流矢量达到 0.45 A，均会触发恢复限幅。电角速度绝对值须低于 70 rad/s，请求幅值须小于 120 mA。自最近一次符合条件的拒绝起，含该拍在内的 20 个控制周期内，比例项电压矢量最多 20 mV。按当前实际采用的测量值或估计值计算，保留前馈与实测积分。退出低速或小请求区间、观测无效或停止时清零。缺帧清除历史，并对当前实测值独立判定。异常帧接近电流预算时三相全低并清空积分。校准和 d 轴受控阶跃不经过这条限幅路径。
+- ADC2 独立任务通常每 2 ms 取一次母线读数。对连续的有效读数取三点滑动中值，保留所选读数的原始码、电压和实际时间戳。新读数无效时立即报告，连续性中断后重新建窗。`bus_voltage_comparisons` 为有效相邻比较次数，`bus_voltage_raw_steps` 与 `bus_voltage_filtered_steps` 为中值处理前后相邻读数之差大于 0.3 V 的次数。一次瞬变及其恢复可计两次。三个计数器在采样任务重建时清零。
+- 电流任务与 USB 控制台之间改用双缓冲区，队列只传递回复指针，诊断任务单独传递短回复。保持 20 kHz 载波、5 kHz 电流环、2.5 kHz 编码器更新，以及 ADC 的触发、完成和采样窗口检查。
+
+[实机报告和复测方法](detent-capture-20261214.md)给出适用的电机与采样配置。以下版本记录按引入时间排列，手感算法以本节更新为准。
+
+## v30 挡位和故障现场
+
+- 实时母线采样板上，停机修改名义 `config.bus_voltage` 保留已接受的校准和质量记录。只有改采样增益，或在无母线采样的板上改供电配置，才会因该电气配置变更要求重新校准。实测电压无效时仍禁止启动。
+- `state="fault"` 时的 `fault_from` 记录首次停机前的状态，`fault_motion` 记录当时最后可信的编码器角度和两个速度估计。`fault` 指当前锁存原因。`calibration_report.error` 属于最近一次校准，清除故障后仍可查阅。
+- `calibration_report.mechanical_range` 为当前校准点最近一个完整平均窗口内机械角最大值与最小值之差，单位 rad。尚无完整窗口时为 0。`mechanical_range_limit` 仍为 0.0035 rad。`calibration_alignment_unstable` 表示校准激励下对齐或测点未能按期稳定。运行中的编码器失跟仍以 `encoder_loss_of_track` 锁存停机。
+- 默认 `ekf_ff` 的普通挡位在速度升高时收紧瞬时电流，保留换挡计数和原有高速暂停、恢复机制。配置读回值和 NVS 布局不变。详见[快转实测与控制参数](detent-recovery-20261212.md)。
+- `ekf_ff` 返回可选对象 `detent_limits`。其中 `speed` 为快速速度绝对值的近期峰值估计（rad/s），`current_limit` 为挡内电流上限（A），`strength_limit` 为外段弹力增益上限（A/rad），`damping_floor` 为阻尼下限（A/(rad/s)）。该对象描述普通挡位在当前速度下可用的参数。参考模式先限制增益，再应用该模式的倍率。端点、无弹力区和其他控制模式各自处理。全局速度衰减和实测电流折返仍可进一步收小目标。
+
+## v29 电流观测器
+
+停机时可在 RAM 中选择电流反馈方式。每次选择都会清空观测器的状态和计数。命令不会启动电机，`save` 不保存此项，重启恢复编译默认值。
+
+```json
+{"id":21,"op":"observer","mode":"ekf_ff"}
+```
+
+| `mode` | 比例项反馈 | 积分项反馈 | 22008 电阻前馈 |
+|---|---|---|---|
+| `raw` | 实测 | 实测 | 关，停止计算 EKF |
+| `shadow` | 实测 | 实测 | 关，后台计算 EKF 供比较 |
+| `ekf` | 有效时使用 EKF | 实测 | 关 |
+| `ekf_ff` | 有效时使用 EKF | 实测 | 开，另含有界的慢变反电动势补偿，标准 22008 构建的默认值 |
+
+仅支持 `20k65_sampling`、5 kHz、ADC2 实测母线、MT6701 和 0.15 V/A。其他组合回到 `raw`。不支持的硬件返回 `observer_unavailable`，无效模式返回 `observer_mode`，运行中返回 `idle_required`。诊断进行中沿用 `diagnostic_busy`。手动配置非零绕组电阻时保留原前馈策略并拒绝额外的 `ekf_ff`，返回 `feedforward_already_configured`。
+
+每次回复的 `current_observer` 包含以下字段。原有 `currents`、`id_current`、`iq`、ADC 数据和保护记录继续反映未经过 EKF 的测量结果。
+
+| 字段 | 说明 |
+|---|---|
+| `available`、`mode` | 当前配置能否运行观测器、当前选择 |
+| `result` | `off` 无可用帧，`seed` 初始化，`tracked` 两相更新成功，`single_phase` 仅采纳一相校正，`gap` 时序不连续，`mismatch` 偏差过大且无法接受估计，`invalid` 输入或协方差异常 |
+| `valid`、`used` | 本帧有有效估计、本帧比例反馈采用估计值。静止全低、旁路计算和校准期间 `used` 为假 |
+| `id`、`iq`、`resistance_ohm` | 第二次转换时的 d、q 电流估计（A）和等效相电阻（Ω）。`valid=false` 时的 0 是占位值 |
+| `currents`、`phases`、`innovation_a` | 仅在估计有效时出现。依次为同一时刻的三相电流估计（A）、两次实际采样的相号（A/B/C 对应 0/1/2）、各次测量减去该时刻预测的残差（A） |
+| `common_a`、`disturbance_v` | v31 在有效估计时返回的共模偏移（A，限于 ±25 mA）和 α、β 轴等效扰动（V，分量限于 ±0.2 V）。两者仅用于后续预测的校正，均为模型估计值 |
+| `updates`、`applied`、`gaps`、`mismatches`、`invalid` | 有效更新、参与比例反馈、时间或 PWM 序号不连续、因残差放弃整帧估计、输入或数值异常的次数 |
+| `single_phase` | 有效更新中只用一相校正的次数，已包含在 `updates` 中 |
+| `downweighted` | v31 有效更新中至少一个相读数被降权的帧数，已包含在 `updates` 中。连续两相跟踪后，创新量绝对值高于 55 mA 和 3 倍预测标准差中的较大值时，按偏差降低增益，原硬拒绝门槛仍优先 |
+| `fallback_limited` | v31 在 `mismatch` 中额外限制比例校正或请求三相全低的帧数，已包含在 `mismatches` 中 |
+| `recovery_limited` | v31 重建观测或恢复反馈期间在非 `mismatch` 帧上限制比例校正或请求三相全低的帧数，不重复计入 `fallback_limited` |
+| `mean_us`、`max_us` | 按 CPU 周期计的平均和最大观测计算时间，包含期间插入的中断 |
+
+计数从每次启动、切换观测方式或重设电气参数时重新累计，停机后保留至下一次复位。只有 `tracked` 与 `single_phase` 能使 `valid` 为真。后者要求 ADC 两笔采样都有效、上一帧完成双相校正、低速小电流且仅一笔偏离预测，最多连续采用一帧。两次残差都保留在 `innovation_a`。估计无效且电流帧可信时，比例项回到实测。无效 ADC 帧仍按原策略跳过或暂停输出。限流、过流和校准始终使用实测。详见[基础观测模型](current-observer-20261212.md)和[v31 复测](detent-capture-20261214.md)。
+
+出现整帧残差超限后，若上一估计电流幅值低于 160 mA、电角速度绝对值低于 15 rad/s、最近四个载波的线电压幅值均低于 2.25 V，观测器清空估计，同时保留时序和已施加的 PWM 信息。若下一对测量仍超出近期电压可解释的范围，继续标记 `mismatch`。判断界限为 `max(0.15, 0.05 + 2 × U峰值 / (3 × 7.2))` A，U 取上述四个载波的最大线电压（V）。这是重新初始化时的数据质量检查。时序中断、转速或电压离开该范围后，恢复常规初始化。通过检查的首帧为 `seed`，下一次有效校正后才能恢复估计反馈。
+
+v31 的比例项限制见[换挡与电流观测](#v31-换挡与电流观测)。在低速保持限幅期间，对未取得可信估计的读数，若已触发电流折返或限幅，或实测 d/q 合成电流达到 0.60 A 和可用目标电流上限 80% 中的较小值，则清空 PI 和绕组前馈并请求三相全低。该帧 `used=false`。原始电流、过流检查和故障停机仍优先。单相校正沿用更严格的条件，上一估计与本次校正的电流幅值都必须低于 60 mA，四个载波的线电压幅值均须低于 0.6 V。
+
+在 `20k65_sampling` 和 5 kHz 控制下，四种反馈方式均在 PWM 计数器归零前 12 µs 请求采样中断。ADC 仍以归零前 2.25 µs 为启动目标，实际触发位置由 `adc_trigger_ticks` 给出。两相窗口、完成时刻和载波一致性检查保持不变。
+
+`ekf`、`ekf_ff` 优先把电压排到采样起始锁存序号加 7 的时刻。若控制任务晚到，改用原有的在线锁存预测。`pwm_apply_delay_us` 表示提交到预计生效之间的时间。主动排队成功不增加 `pwm_deferred`，未能提交本次电压会增加这个计数。
 
 ## v23：运行中更新手感
 
@@ -253,7 +326,7 @@ USB 发送改为每次最多 **512 字节**，修复扩展诊断回复超过 409
 | `pulse` | active 时播放 3 ms 正向 + 3 ms 反向小电流脉冲，受电流限制和高速触觉衰减约束 |
 | `save` | 仅停机时，写入带版本/CRC 及编码器身份的 NVS 配置、校准和独立质量记录；写入尝试后重建采样并返回新快照，保留已有故障，不保存或恢复 enabled 状态 |
 
-## 校准请求与质量结果（v19）
+## 校准请求与质量结果
 
 ```json
 {"id":3,"op":"calibrate"}
@@ -262,9 +335,13 @@ USB 发送改为每次最多 **512 字节**，修复扩展诊断回复超过 409
 
 三个参数都是可选的顶层字段，省略时分别使用 0.16 A / 0.25 A / 3.0 V。请求必须满足 `0.02 ≤ current ≤ max_current ≤ 0.25` A 和 `0.05 ≤ voltage ≤ 3.0` V，max_current 不得超过当前 `config.current_limit`。只修改本次校准计划，不改 config。非数值/非有限参数返回 `calibration_parameters`；电流顺序或范围错误返回 `calibration_current_range`，电压越界返回 `calibration_voltage_range`，超运行电流预算返回 `calibration_exceeds_current_limit`，非 idle 返回 `idle_required`。
 
-正反向分别以 `j × π/2`、j=0…28 扫描 7 圈电角度，对本电机约一机械圈；保留连续角度，使用所有点拟合方向与极对数，以圆周平均求零点。极对数相对 7 的误差须 ≤3%，双向零点差 ≤0.12 rad、最大回差 ≤0.30 rad、残差 RMS ≤0.12 rad、最大残差 ≤0.35 rad；6 个非拟合位置的最大复核误差 ≤0.20 rad，均为电角度。电流跟踪、停稳和反馈有效性须同时满足。拟合数值不是替换固定整数 7 的运行极对数，而是质量证据。
+v28 在 `phase_check` 阶段依次施加 A+、C−、B+、A−、C+、B− 六个相隔 60° 电角度的探测矢量，每次从零缓升，电压最多 0.5 V 且受请求上限限制。每个方向取三个独立窗口，每个窗口至少 200 ms、每相至少 256 次真实采样。各窗口单独检查激励、极性和主相电流。一个方向的各窗口按实际样本数汇总。每个通道用正反向均值之差的一半检查响应比例，正反向均值之和的一半若绝对值超过 0.020 A 则报 `calibration_phase_asymmetry`。测量结果不改写电流零偏或增益。
 
-机械停稳或回差/方向偏差/残差失败时，电流可乘以 1.5、封顶 max_current 后重试，最多 3 次且共用序列 120 秒上限。电流跟踪、相检查、电压饱和及反馈异常不触发升流重试。含 offsets 的固件总上限为 121 秒；主机工具等待默认 130 秒，仅增加接收终态的余量。`calibration_check.py --firmware-defaults` 明确发送裸请求；不带该标志时，它显式发送主机默认参数，不能替代固件默认值测试。
+正反向扫描都从电角度 `π/8` 起计。两次扫描分别按正序和倒序访问 `π/8 + j × π/2`，j = 0…28，跨 7 个电周期，约一机械圈。用全部 58 个连续角度拟合方向、极对数和圆周平均零点。两方向拟合极对数相对 7 的误差各须 ≤3%，双向零点差 ≤0.12 rad、最大回差 ≤0.30 rad、残差 RMS ≤0.12 rad、最大残差 ≤0.35 rad。运行时使用固定整数 7，拟合值只用于判断校准质量。
+
+复核点仍为 `(0.5 + 5 × i) × π/2`，i = 0…5。长距离移位用 120 ms 加减速段和 1.48 电周/秒的匀速段。每次到点前做幅度逐步减小的反向运动，回到原目标后再停稳 150 ms、采集至少 150 ms 且不少于 128 个有效样本。拒帧会清空尚未完成的平均窗口，单点 2 秒时限不延长。只在电流跟踪、位置稳定、反馈质量均合格时计算电角度误差。每个绝对误差都须 ≤0.20 rad，超限立即失败，复核数据不参与拟合。
+
+复核前，机械停稳或回差、方向偏差、残差失败时，电流可乘以 1.5、封顶 `max_current` 后重扫。v28 还会检查已通过拟合的扫描。若最大残差超过 0.20 rad、扫描未触发饱和判据且允许完整升至 1.5 倍电流，先重扫再复核。固定电流计划保持原值。电流跟踪、相检查、电压饱和、反馈异常或复核失败均不触发升流。最多 3 次尝试共用 120 秒上限，含 offsets 的总上限为 121 秒。主机默认等待 130 秒，给接收终态保留余量。`calibration_check.py --firmware-defaults` 发送裸请求，不带该标志则显式发送主机参数。
 
 `calibration_report.stage` 正常路径为 `offsets → phase_check → align → forward → reverse → evaluate → align → verify → complete`，启动后尚未运行时为 `not_run`，退出还可能为 `failed` / `cancelled`。顶层 state 保持旧枚举：正反向扫描使用 sweep，拟合/复核使用 settle，其余激励阶段使用 align。主机应同时检查 idle、`calibration_report.passed:true`、`calibration_quality.verified:true` 和零输出；旧 `calibration.valid:true` 在新尝试期间仍可保留，不能单独作为成功判据。
 
@@ -280,8 +357,11 @@ USB 发送改为每次最多 **512 字节**，修复扩展诊断回复超过 409
 | `phase_check_passed` | quality/report 共有；仅使用独立采到的相电流完成对应关系/极性检查；不代表绝对感测增益已标定 |
 | `offset_noise_a[3]` / `offset_sem_a[3]` / `offset_drift_a[3]` | quality/report 共有；该次零偏噪声、名义均值标准误、扣除随机均值不确定度后的漂移，A |
 | `calibration_report.zero_forward` / `zero_reverse` | 两方向独立求得的电角度零点 rad |
+| `calibration_report.observed_angle` / `observed_command` | 最近一个合格位置窗口的连续机械角均值及目标电角度，单位 rad。窗口完成前为 0，可能与当前运动目标不同 |
+| `calibration_report.verification_errors` | 按实际复核顺序记录的有符号电角度误差，单位 rad。复核前为空数组。超限时包含触发停止的末项，`verification_points` 仅统计通过的点 |
 | `calibration_report.observed_d` / `observed_q` / `tracking_error` / `saturation_fraction` | 最近统计窗口的指令定子角坐标电流 A、跟踪误差 A、饱和样本比例；可解释等待/失败原因 |
-| `calibration_report.phase_a_response[3]` / `phase_b_response[3]` / `phase_c_response[3]` | 各相激励下的三通道独立采样均值 A；不采用重建相充当测量证据 |
+| `calibration_report.phase_a_response[3]` / `phase_b_response[3]` / `phase_c_response[3]` | A、B、C 正向激励下按 A/B/C 排列的独立采样均值，单位 A |
+| `calibration_report.phase_a_reverse[3]` / `phase_b_reverse[3]` / `phase_c_reverse[3]` | 同一通道顺序的反向激励均值，保留实际符号。正反两组均不采用重建相 |
 
 取消或失败时，旧 calibration 和 calibration_quality 保持不变；report 则记录新尝试的取消或失败。失败锁存 fault，disable 不清除，显式 clear 才尝试清除；不能自动清除后重新使能。新结果只在 RAM 中生效，直到停机 save。
 
@@ -308,7 +388,7 @@ NVS 的 `smartknob/settings_v1` 基础配置/校准布局保留，另以 `cal_qu
 | min_position / max_position | 有序整数，±10000 |
 | mode | 0=自由，1=档位，2=有限行程，3=弹簧；4–16 为参考预设，16=无摩擦，映射见上方 v20 |
 
-原 0–3 模式的手感参数允许在运行期间修改；参考模式 4–15 的独立参数按 v21 节要求先停机。电气参数也需要先停机。原模式只调整强度、阻尼、切换点和电流限制时保留档位中心与电流环积分；模式、档距或行程边界改变时在当前机械位置重建中心，逻辑位置为 clamp(0, min_position, max_position)。参考模式使用其独立配置的初始 position。被状态机拒绝的请求（例如运行中重复 enable）也不会续期通讯看门狗。显式修改配置母线/增益会清除电角度有效标志，要求重新校准；正常 ADC2 母线更新不修改配置，也不使校准失效。
+支持 `live_haptics_config` 时，原模式和参考模式可在运行期间调手感。只调整强度、阻尼、切换点和电流限制时保留档位中心。同模式改变档距或行程时在当前机械位置重建中心并保留范围内的逻辑位置。电气参数需要先停机。关于重新校准的条件，见 [v30 挡位和故障现场](#v30-挡位和故障现场)。正常 ADC2 母线更新不修改配置，也不使校准失效。
 
 运行电流上限与异常停机阈值用途不同。目标始终限制在 `±current_limit`，并按实测相电流和 d/q 电流进一步收减。v6 沿用自 v4 起的分级瞬态保护：
 
@@ -324,7 +404,7 @@ NVS 的 `smartknob/settings_v1` 基础配置/校准布局保留，另以 `cal_qu
 
 ## SmartKnob 挡位力矩与电流响应
 
-v6/v7 构建的 `detent_profile:"smart_knob"` 标识当前算法。普通挡位和有限行程内的普通挡位使用以下规则，电流方向仍为编码器机械坐标：
+v6/v7 起的 `detent_profile:"smart_knob"` 标识基础算法。普通挡位和有限行程内的普通挡位使用以下规则，电流方向仍为编码器机械坐标。`ekf_ff` 在此基础上先后加入[v30 挡位响应修正](detent-recovery-20261212.md)和[v31 换挡及回程控制](#v31-换挡与电流观测)。
 
 1. 以 `error = angle − center` 判定换挡。仅在 `abs(error) > width × snap` 时移动中心及逻辑 position，随后重新计算 error；有限行程夹紧在 min/max。跨多挡使用 `ceil((abs(error) − width × snap) / width)` 计算次数，修正旧 `floor(...) + 1` 在精确多挡阈值处多进一挡的问题。
 2. 中心弹力死区 `dead_zone = min(width × 0.2, π/180)`。弹力输入 `input = −error + clamp(error, −dead_zone, dead_zone)`，原始目标为 `strength × input − damping × velocity_fast`。这里的 center 与换挡判定相同，不再按半挡距重新取模。因此跨过 snap 后，弹力在该周期转向新的中心；未跨挡时，死区边缘的弹力连续起升。
@@ -333,11 +413,15 @@ v6/v7 构建的 `detent_profile:"smart_knob"` 标识当前算法。普通挡位�
 
 历史 `dma-localized-v4`、`dma-localized-v4-10k50-voltage-exp3` 和 `dma-v5-bus-sense` 的 `detent_profile` 为 `localized_barrier`：中心两侧各 0.3 挡距内为零弹力、零阻尼，峰值固定在 0.4 / 0.6 挡距，0.5 挡距的弹力为零，snap 只改变逻辑 position。这解释了逻辑换挡与波形峰值错位；该曲线已由 v6 的共用中心 P/D 替代。协议版本及已有配置字段保持兼容，但相同 strength/damping 数值的手感会变化。
 
-`quiet_output` 表示电气静音：原始力矩意图严格为零且速度低于 0.25 rad/s 连续 20 ms 后，清空 d/q PI 并输出零电压。任何非零力矩意图立即恢复连续电流控制；速度超过 0.7 rad/s 也立即恢复，以便抵消反电动势、避免转动空隙产生短路制动。进入/退出速度迟滞避免静止编码器噪声反复开关。这不是按电流幅值硬切断，微小非零跨档力矩仍保持连续。
+`quiet_output` 表示电气静音。原始力矩意图严格为零且速度低于 0.25 rad/s 连续 20 ms 后，清空 d/q PI 并请求零电压。任何非零力矩意图立即恢复连续电流控制，速度超过 0.7 rad/s 也立即恢复，以便抵消反电动势、避免转动空隙产生短路制动。进入和退出的速度迟滞避免静止编码器噪声反复开关，微小非零跨档力矩仍保持连续。
 
-v6 继续沿用 v4 已清理的输入路径：不使用 0.15 ms 双级位置平滑、一码偏差限制或两编码器区间挡位速度分支。换挡判定和力矩计算直接使用同一个连续角度加快速速度预测；按时间戳与传感器延迟补偿的预测保留，0.5 ms 速度滤波继续服务于预测和阻尼。电流 Park 变换仍使用电流采样时刻的预测电角度。
+v28 的 20 kHz 交错采样路径按请求来源调度 PWM。普通电流控制指令即使电压为零，或量化后三相比较值都为 2000，仍须遵守两相采样之间的写入限制。需要延后的指令只允许在预计的计数器归零事件（TEZ）生效。若错过该事件或对应的采样仍在进行，过期的电角度预测作废。
 
-电流目标增加、撤力和反向直接生效，已删除 1000 A/s 的额外目标上升斜坡；目标仍受实测超限降额及 d 轴电流余量限制，实际绕组电流由 PI 与电压能力决定。电阻前馈在电压圆约束内与 PI 相加。`current_feedforward_ohms` 报告 Kconfig 中的近似绕组电阻，当前默认 0（关闭）；不是在线测量值，不属于 NVS Config。此前 4.5 Ω 是旧 2804 的估计值，换用 22008 后未复用。
+普通手感静止时已是全低的 PWM 影子寄存器无需重写。若仍有待生效的控流指令，先用静止请求取代或取消。若下一个写入时刻落在两次有效相采样之间，普通静止请求最多额外等待一个 PWM 周期（50 µs）。同一请求不能反复延后，已排队的紧急清零也不会被降级。停机、故障、采样恢复和诊断 d 轴释放保留原先的处理。实际采样跨越 PWM 变化时仍拒绝该组，增加 `adc_reject_counts.pair_change`。
+
+v6 继续沿用 v4 已清理的输入路径：不使用 0.15 ms 双级位置平滑、一码偏差限制或两编码器区间挡位速度分支。v31 的 `ekf_ff` 将换挡判定移到实测连续角度，其他路径仍共用预测角。按时间戳与传感器延迟补偿的预测保留，0.5 ms 速度滤波继续服务于预测和阻尼。电流 Park 变换仍使用电流采样时刻的预测电角度。
+
+电流目标增加、撤力和反向直接生效，目标仍受实测超限降额及 d 轴电流余量限制。电阻前馈在电压圆约束内与 PI 相加。`current_feedforward_ohms` 报告运行模式采用的固定前馈系数。`ekf_ff` 对 22008 使用 8.3 Ω，其他方式沿用 Kconfig 手动值（默认 0）。此项独立于 EKF 在线估计的等效电阻，也不写入 NVS。校准保留原手动参数和原反馈。
 
 弹簧与行程端点的回程阻尼取 `max(damping, 0.04)` A·s/rad，防止将低阻尼档位参数用于持续弹性回中而产生余振；普通挡位仅使用配置 damping，不使用该最小值。遥测 `elastic_min_damping` 报告该值。自由模式、弹簧和端点的力矩规则未随普通挡位恢复而改变。
 
@@ -407,7 +491,7 @@ v4 保留兼容字段 `detent_quiet_velocity:false`，实验性的两编码器�
 - `current_trip_limit` / `current_absolute_trip`：当前持续过流阈值 / 单样本立即停机阈值 A；前者会在降低运行上限的 20 ms 过渡期内保留旧值。
 - `current_peak_trip` / `current_peak_trip_ms`：快速保护阈值 5 A / 暴露预算 1 ms。`current_overload_trip_ms` 为普通超限暴露预算 20 ms，`current_trip_recovery_ratio` 为恢复时间倍率 4。`current_absolute_trip` 当前为 6 A。上位机应读取固件报告值，不沿用旧版 1.25 A / 1.75 A 常量。
 - `current_target_limit` / `current_limited`：收减后可用的 q 轴目标幅度 A / 是否正在限流；停机时幅度为 0。
-- `fault_current_valid` / `fault_currents` / `fault_current_trip_limit`：首次过流停机时的有效标志、U/V/W 电流 A 和当时持续过流阈值 A；锁存至 `clear`，不受停机后失效的实时电流影响。`fault_motion` 另锁存过流时最近的 angle / velocity / velocity_fast，避免将停机后速度误当作故障时速度。上述可选字段不改变协议版本。
+- `fault_current_valid` / `fault_currents` / `fault_current_trip_limit` 表示首次过流停机时的有效标志、U/V/W 电流 A 和当时持续过流阈值 A，锁存至 `clear`。v30 的 `fault_motion` 适用于所有锁存故障，其存在与过流现场是否有效相互独立。
 - `haptic_scale`：实际触觉力度系数 0–1；非 active 状态为 0。`speed_limited` 表示力度尚未完全恢复；`haptic_paused` 表示达到高速阈值后仍等待减速，暂停刚开始的淡出阶段系数可以大于 0。`haptic_fade_start` / `haptic_speed_cutoff` 是渐弱及暂停阈值（rad/s，当前 25 / 40）。`haptic_resume_speed` 为恢复速度（5 rad/s），`haptic_resume_hold_ms` 为低速保持时间（约 30 ms），`haptic_fade_in_ms` 为完整恢复时间（500 ms）。这些是可选遥测字段；旧上位机可忽略，协议仍为 v1。
 - `calibration`：valid、direction（±1）、pole_pairs（固定 7）、electrical_zero（rad）。NVS 同时保存编码器身份；读取旧版本时将其视为 AS5600 校准。与当前源码所选类型不匹配时仍恢复 `config`，但 `calibration.valid` 为 false，`enable` 返回 `calibrate_first`。重新校准并在停机后 `save`，才保存新编码器的校准。更换同型号传感器或调整机械安装也应重新校准，类型身份不能自动识别这类机械变化。
 - `calibration_quality` / `calibration_report`：分别为已接受结果的质量证据和最近一次尝试，详见“校准请求与质量结果”。取消或失败只更新后者，不能据后者覆盖仍被保留的已接受结果。
@@ -419,6 +503,39 @@ v4 保留兼容字段 `detent_quiet_velocity:false`，实验性的两编码器�
 触觉状态机、无摩擦保持、限流和故障保护均由 ESP32 电机任务执行，USB 控制台通过队列提交离散命令。定时测试脚本可在其明确的测试生命周期结束时主动 `disable`，这不是固件对普通上位机的存活要求。需要通讯租约的产品可在构建时设置正数毫秒值，此时仅成功接受的命令续期，超时锁存 `host_timeout`；主机应按实际 `host_lease_ms` 显示该设备的行为，不能假定任何构建均可离线持续运行。
 
 ## 可选板上诊断构建
+
+v29 的 `CONFIG_KNOB_CURRENT_TRACE=y` 依赖 `CONFIG_KNOB_DIAGNOSTICS=y`、20k65、5 kHz 和母线采样。正式构建关闭两项诊断开关。扩展记录默认使用 512 帧，满速约 102.4 ms，可配置到 640 帧。原 `samples` 行结构不变。
+
+启用扩展时，`diagnostic.current_trace_supported=true`，可在电机空载、底座固定时执行以下固定角度 d 轴阶跃。每次测试都自动释放并停机。
+
+```json
+{"id":31,"op":"diagnose","axis":"d","mode":0,"velocity":0,"current":0.16,"drive_ms":950,"observe_ms":150,"profile":"step"}
+{"id":32,"op":"diagnose","axis":"q","mode":1,"velocity":30,"current":0.15,"drive_ms":350,"observe_ms":1350,"profile":"release"}
+```
+
+v31 增加按位移交还控制权的 `profile="travel"`。仅当 `diagnostic.travel_supported=true` 时可用，要求 q 轴、`travel_rad` 为 0.005～1.2 rad、速度绝对值 1～12 rad/s、电流 0.02～0.12 A 并满足设备限流，驱动上限 50～600 ms，观察 500～10000 ms。方向取速度的符号。在实际角度达到目标或驱动时限到达时结束激励，随后恢复正常挡位控制并按时停机。
+
+```json
+{"id":33,"op":"diagnose","axis":"q","mode":12,"velocity":-5,"current":0.08,"drive_ms":480,"observe_ms":850,"profile":"travel","travel_rad":0.101}
+```
+
+诊断摘要中 `travel_handoff_us` 从激励开始计时，只有提前达到位移时才有有效值。未达到时，检查工具判定失败。逐控制帧波形从交接开始，行时间戳仍相对激励开始。从交接后 100 ms 到观察结束按新鲜编码器样本独立统计 `tail_samples`、`tail_span_rad`、`tail_peak_fast`、`tail_rms_fast`，依次为样本数、机械角极差、快速速度绝对峰值和均方根（rad/s）。`tools/motor_release_check.py --travel-rad` 会同时检查两段记录。
+
+`profile="release"` 仅用于开启 `CONFIG_KNOB_CURRENT_TRACE` 的诊断固件，限 q 轴。沿用普通速度激励、观察时限和停机条件，从驱动结束前 4 ms 开始逐控制周期记录，缓冲区满即停止记录。可用 `tools/motor_release_check.py --release-trace` 读取。检查最后 500 ms 是否停稳时应另跑一次默认的全程降采样记录。
+
+`profile="step"` 仅接受 d 轴、模式 0、速度 0、电流 0.05–0.25 A 且不超过当前限流、驱动 600–2000 ms、观察 100–1000 ms。沿用原有爬升和位移、转速监视。驱动最后 80 ms 每隔 2.6 ms 在 25% 和 100% 请求之间切换，从切换前 10 ms 起满速记录。省略 `profile` 则沿用普通测试。
+
+有样本的 `diagnostic_read` 页新增 `diagnostic.current_trace`，每行与 `diagnostic.samples` 的同一行配对。
+
+| 从 0 起的列号 | 内容 |
+|---|---|
+| 0–2 | 两次电流采样中点时间（µs，低 32 位）、PWM 锁存序号（低 32 位）、两次采样间隔（µs） |
+| 3–4 | 控制使用的采样电角度（rad）、母线电压（V） |
+| 5–7、8–10、11–13 | 三组 A/B/C 比较值，依次是第一笔采样前、第二笔采样后、DMA 刷新转换后的锁存值 |
+| 14–16 | 估计 Id、Iq（A）、等效相电阻（Ω） |
+| 17–19 | 结果代码（0 至 6 依次为 off、seed、tracked、gap、mismatch、invalid、single_phase）、是否用于比例项（0/1）、耗时（µs） |
+
+普通长诊断会抽取部分帧。只有锁存序号相邻差为 4 且时间连续的片段才适合重放 5 kHz 预测。可用 `tools/current_observer_check.py` 自动比较三种反馈方式。`summary` 中 `rising_400us_ma` 和 `falling_400us_ma` 取完整阶跃自切换起的第 3 帧电流，按上升、下降沿数分别加权。`early_rmse_ma` 汇总第 3～6 帧的未滤波实测电流误差，对应约 0.4～1.0 ms。`tracking_rmse_ma` 仍覆盖整个切换序列，包含新 PWM 尚未生效时的样本。
 
 仅 `CONFIG_KNOB_DIAGNOSTICS=y` 接受以下命令；正常镜像返回 `unknown_op`。
 
@@ -441,15 +558,15 @@ d 轴驱动期满后立即请求零电压，观察阶段继续保持零输出；
 
 可选 `diagnostic` 对象含 busy、cancelled、axis、reference、stage、count、peak_speed、peak_current、muted_samples、recovered。stage：0=空闲，1=准备，2=测试驱动，3=释放，4=完成，5=中止，6=普通手拨记录中，7=手拨记录已冻结。recovered 表示 q 轴释放阶段经历完整静音后力度恢复到 1；不等同于机械已完全静止，也不是 d 轴诊断的电流跟踪验收值。q 轴驱动阶段的测试电流用于模拟外部甩转，因此不受触觉静音系数影响，仍受电流限制约束。
 
-样本的前 16 列保持：`[elapsed_us, angle, velocity, target, iq, id_current, haptic_scale, voltage_q, phase_peak, flags, velocity_fast, voltage_d, adc_raw_a, adc_raw_b, sample_start_tick, sample_end_tick]`，容量 2048。v2 在旧版 12 项数组末尾追加两相原始 ADC 码及采样窗口时刻；读取旧固件时应接受缺少末尾四项。flags 的低 8 位为 stage，bit 8 为 haptic_paused，bit 9 为 speed_limited，bits 16–17 / 18–19 为两次实际采样的相号 0/1/2。电流方向与普通遥测相同。取回样本使用原协议身份、请求 ID 和当前 32768 字节主机回复缓冲上限（请求正文最大 2047 字节）。
+样本的前 16 列为 `[elapsed_us, angle, velocity, target, iq, id_current, haptic_scale, voltage_q, phase_peak, flags, velocity_fast, voltage_d, adc_raw_a, adc_raw_b, sample_start_tick, sample_end_tick]`。v2 在旧版 12 项数组末尾追加两相原始 ADC 码及采样窗口时刻。读取旧固件时应接受缺少末尾四项。flags 的低 8 位为 stage，bit 8 为 haptic_paused，bit 9 为 speed_limited，bits 16–17 / 18–19 为两次实际采样的相号 0/1/2。电流方向与普通遥测相同。取回样本使用原协议身份、请求 ID 和当前 32768 字节主机回复缓冲上限（请求正文最大 2047 字节）。
 
-v10 d 轴诊断在该数组末尾追加第 17 项 `target_d`，v20 保留该布局。v20 q 轴诊断追加四项 `hold_phase, hold_reference, hold_correction, hold_feedforward`，共 20 列。两种轴的采集间隔均为 `max(200, ceil((drive_us + observe_us) / 2047))` µs，实际按有效控制 tick 向上取整，保证缓冲覆盖长释放尾段；有效采样不足时记录更稀疏。USB 快照均值和抽取记录不是完整 5 kHz 电流纹波。
+v10 d 轴诊断在该数组末尾追加第 17 项 `target_d`，v20 保留该布局。v20 q 轴诊断在前 16 列后追加四项 `hold_phase, hold_reference, hold_correction, hold_feedforward`，共 20 列。
 
-历史短驱动的全频率记录已改用上述统一周期；普通 enable 的环形记录仍按完整控制频率采集。
+v29 的记录容量 N 由 `CONFIG_KNOB_DIAGNOSTIC_CAPACITY` 决定，普通诊断默认 1024 帧，开启电流扩展后默认 512 帧。普通 d、q 测试以 `max(200, ceil((drive_us + observe_us) / (N - 1)))` µs 为最小间隔。在 20k65 下，若该值大于 200 µs，先加 50 µs 后向上取整到 200 µs 的整数倍，若周期数能被 3 整除则再加一周期，最后提前 50 µs 开始等候有效帧。这能减少记录反复落在同一采样相对上的偏差。按 `elapsed_us` 读取实际时间，长记录和 USB 快照不能还原完整 5 kHz 波形。阶跃测试的记录时段见上文，普通 enable 的环形记录仍按完整控制频率采集。
 
 `diagnostic_hold` 是有载斜坡排查用的短时目标保持，仅在 active、有有效电流、未运行其他诊断且速度低于 2 rad/s 时接受。`current` 使用机械方向，幅值 0.04–0.25 A，不得超过运行电流上限，符号须与当时目标一致。它保持请求目标最多 750 ms，仍经过正常速度包络、限流、PI 和故障保护。超过起点四分之一挡宽（上限 0.05 rad）或速度达到 5 rad/s 会提前停止。期间只接受 status/disable，不能续期；结束自动失能并冻结普通环形记录，flags bit 11 标识保持样本。该命令不保存配置，不在上电时启动；主机应使用保持前稳定目标的均值，避免负载变化混淆比较。750 ms 保持后的 5 kHz 环形记录只覆盖保持稳态，不包含切换起点。
 
-诊断构建的普通 enable 会复用记录缓冲，以完整控制频率滚动记录最近 2048 个样本（约 410 ms）；disable 或故障后冻结，可通过 diagnostic_read 取出，记录中读取会返回 disable_before_trace_read。手拨记录 flags 的 bit 10 表示 quiet_output，bits 16–17 / 18–19 为两次实际采样的相号 0/1/2。`tools/exercise.py --capture` 在停止后自动保存 `.trace.json`，用于排查 USB 低速查询看不到的快速电流变化。正常构建没有此缓冲或自动记录。
+诊断构建的普通 enable 会复用记录缓冲，以完整控制频率滚动记录最近 `CONFIG_KNOB_DIAGNOSTIC_CAPACITY` 个样本。disable 或故障后冻结，可通过 diagnostic_read 取出，记录中读取会返回 disable_before_trace_read。手拨记录 flags 的 bit 10 表示 quiet_output，bits 16–17 / 18–19 为两次实际采样的相号 0/1/2。`tools/exercise.py --capture` 在停止后自动保存 `.trace.json`，用于排查 USB 低速查询看不到的快速电流变化。正常构建没有此缓冲或自动记录。
 
 `diagnostic_restore_calibration` 仅在诊断构建、idle 且无正在执行的诊断时接受，用于将同一设备烧录前备份的校准恢复到 RAM。请求包含 `encoder` 字符串和完整 `calibration` 对象；编码器名称必须等于当前构建名称，valid 必须为 true，direction 为 ±1，pole_pairs 为 7，electrical_zero 为 `[0, 2π)` 内有限数。身份不符返回 `calibration_identity`，字段不合法返回 `invalid_calibration`，非 idle 返回 `idle_required`。调用只恢复 RAM 基础校准，并清除 calibration_quality 的验证标记；不使能、不改配置、不写 NVS。
 
@@ -463,6 +580,8 @@ device.request("diagnostic_restore_calibration",
 该接口不验证备份是否属于当前物理转子或磁铁安装位置；只有在安装与接线未变化时，原备份才仍有相同含义。普通运行配置仍通过停机后的完整 `configure` 恢复；`tools/stall_window_check.py` 本身不生成新校准，退出时核对配置和校准与进入时一致。
 
 
-## v24：USB 鼠标滚轮
+## v24–v27：USB 滚动输出
 
-新增 `wheel_enable` / `wheel_disable`，只切换设备端 USB 滚轮，不修改 `config`、校准或 NVS。`status.usb_wheel` 返回能力、设备开关状态、枚举/暂停/可输出状态及累计输出计数。设备重启默认关闭，关闭调参端口不关闭已开启的 HID 滚轮。完整字段、标准鼠标报文与升级方法见 [USB 滚轮协议与使用说明](usb-wheel.md)。
+`wheel_enable` / `wheel_disable` 只切换设备端 USB 滚动输出，不修改 `config`、校准或 NVS。v25 起支持 `{"op":"wheel_configure","wheel":{"gain":1.5}}` 调整 RAM 速度映射（0.1–10×）。重启默认关闭、1×，关闭调参端口不会停用 HID。
+
+v27 的 `usb_wheel.output_mode` 返回主机实际选择的通道：`touchpad` 为双触点纵向手势，`wheel` 为兼容鼠标滚轮。`surface_enabled` 表示主机是否允许表面输入；`touchpad_units_per_turn` 为触摸板逻辑位移/圈，`steps_per_turn` 与 `resolution_multiplier` 仍描述鼠标回退。旧固件没有 `output_mode`，不能据 120× 判断为触摸板。完整字段、报文与升级方法见 [USB 滚动协议与使用说明](usb-wheel.md)。

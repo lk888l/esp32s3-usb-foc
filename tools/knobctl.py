@@ -110,7 +110,10 @@ class Knob:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", default="/dev/ttyACM0")
-    parser.add_argument("op", choices=["status", "calibrate", "enable", "disable", "clear", "zero", "pulse", "save", "configure"])
+    parser.add_argument("op", choices=["status", "calibrate", "enable", "disable", "clear", "zero", "pulse",
+                                       "save", "configure", "observer"])
+    parser.add_argument("--feedback", choices=("raw", "shadow", "ekf", "ekf_ff"),
+                        help="Idle-only current feedback selection for observer (RAM only)")
     parser.add_argument("--seconds", type=float, default=5, help="Enable duration; always disables at end")
     parser.add_argument("--calibration-timeout", type=float, default=130,
                         help="Host calibration deadline in seconds (default: 130; firmware remains bounded to 121)")
@@ -132,11 +135,23 @@ def main():
         parser.error("Calibration parameters require the calibrate operation")
     if args.mode is not None and args.op not in ("configure", "enable"):
         parser.error("--mode requires configure or enable")
+    if args.op == "observer" and (args.feedback is None or args.config is not None):
+        parser.error("observer requires --feedback and does not take a configuration")
+    if args.op != "observer" and args.feedback is not None:
+        parser.error("--feedback requires observer")
     if args.op == "configure" and args.config is None and args.mode is None:
         parser.error("configure requires --config or --mode")
     device = Knob(args.port)
     try:
         initial = device.request("status")
+        if args.op == "observer":
+            if initial["state"] != "idle":
+                raise RuntimeError("Stop the motor before changing current feedback")
+            response = device.request("observer", mode=args.feedback)
+            if response["current_observer"]["mode"] != args.feedback:
+                raise RuntimeError("Feedback mode was not applied")
+            print(json.dumps(response["current_observer"], indent=2))
+            return
         config = json.loads(args.config.read_text()) if args.config else None
         if args.mode is not None:
             config = common_configuration(initial["config"]) if config is None else config
@@ -154,6 +169,8 @@ def main():
                 progress = {key: response[key] for key in ("state", "fault", "angle", "iq", "currents", "sample_us", "rejected_samples")}
                 if args.op == "calibrate" and "calibration_report" in response:
                     progress["calibration_report"] = response["calibration_report"]
+                if args.op == "enable" and "current_observer" in response:
+                    progress["current_observer"] = response["current_observer"]
                 print(json.dumps(progress))
                 if response["state"] == "fault":
                     raise RuntimeError(response["fault"])
@@ -168,7 +185,12 @@ def main():
                 if args.op == "calibrate":
                     raise TimeoutError(f"Calibration did not finish in {args.calibration_timeout:g} seconds")
     finally:
-        device.close()
+        # The observer command never starts the motor. A rejected change
+        # must leave an already active session alone.
+        if args.op == "observer":
+            device.serial.close()
+        else:
+            device.close()
 
 
 if __name__ == "__main__":

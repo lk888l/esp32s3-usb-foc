@@ -171,6 +171,41 @@ class CalibrationCheckTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(RuntimeError):
                 check.compare_calibrations(values)
 
+    def test_signed_verification_evidence(self):
+        limit = check.MAX_VERIFICATION_ERROR
+        errors = [.05, -.02, .10, -limit, 0, .02]
+        accepted = {"verification_max": limit}
+        report = {**accepted, "verification_errors": errors}
+        check.require_verification_evidence(report, accepted)
+        for invalid in [None, "missing", errors[:5], errors + [0]] + [
+                errors[:3] + [value] + errors[4:] for value in
+                (.216413975, -.2735405, .20000002, float("nan"), float("inf"), False, ".1")]:
+            with self.subTest(invalid=invalid), self.assertRaises(RuntimeError):
+                check.require_verification_evidence({**report, "verification_errors": invalid}, accepted)
+        for invalid in [None, True, float("nan"), 0, .19, .20001]:
+            with self.subTest(peak=invalid), self.assertRaises(RuntimeError):
+                check.require_verification_evidence({**report, "verification_max": invalid}, accepted)
+            with self.subTest(accepted=invalid), self.assertRaises(RuntimeError):
+                check.require_verification_evidence(report, {"verification_max": invalid})
+
+    def test_false_success_with_excessive_fourth_error_is_rejected(self):
+        snapshot = FakeKnob.snapshot
+
+        def excessive_error(device):
+            sample = snapshot(device)
+            if sample["calibration_report"]["passed"]:
+                sample["calibration_report"].update(
+                    verification_errors=[0, 0, 0, -.216413975, 0, 0], verification_max=.216413975)
+                sample["calibration_quality"]["verification_max"] = .216413975
+            return sample
+
+        with patch.object(FakeKnob, "snapshot", excessive_error):
+            report = self.run_fake()
+        self.assertFalse(report["passed"])
+        self.assertIn("independent verification error", report["error"])
+        self.assertEqual(len(report["runs"]), 1)
+        self.assertEqual(report["final"]["duty"], [0, 0, 0])
+
     def test_complete_runs_keep_latest_result_without_saving(self):
         report = self.run_fake()
         self.assertTrue(report["passed"])

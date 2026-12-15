@@ -2,10 +2,25 @@ cmake_minimum_required(VERSION 3.20)
 project(knob_host_tests LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 enable_testing()
+add_executable(current_observer_tests current_observer_tests.cpp
+    ../components/knob_core/src/current_observer.cpp ../components/knob_core/src/control.cpp)
+target_include_directories(current_observer_tests PRIVATE ../components/knob_core/include)
+target_compile_options(current_observer_tests PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME staggered_current_ekf COMMAND current_observer_tests)
 add_executable(wheel_tracker_tests wheel_tracker_tests.cpp)
 target_include_directories(wheel_tracker_tests PRIVATE ../components/knob_usb/include)
 target_compile_options(wheel_tracker_tests PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME usb_wheel_tracker COMMAND wheel_tracker_tests)
+add_executable(wheel_hid_tests wheel_hid_tests.cpp)
+target_include_directories(wheel_hid_tests PRIVATE ../components/knob_usb/include)
+target_compile_options(wheel_hid_tests PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME usb_wheel_hid COMMAND wheel_hid_tests)
+foreach(scroll_test IN ITEMS touchpad_hid touchpad_gesture scroll_output)
+    add_executable(${scroll_test}_tests ${scroll_test}_tests.cpp)
+    target_include_directories(${scroll_test}_tests PRIVATE ../components/knob_usb/include)
+    target_compile_options(${scroll_test}_tests PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+    add_test(NAME usb_${scroll_test} COMMAND ${scroll_test}_tests)
+endforeach()
 add_executable(live_config_tests live_config_tests.cpp
     ../components/knob_core/src/control.cpp ../components/knob_core/src/reference_modes.cpp
     ../components/knob_core/src/frictionless.cpp)
@@ -63,6 +78,13 @@ target_include_directories(haptic_profile_tests PRIVATE ../components/knob_core/
 target_compile_options(haptic_profile_tests PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME smart_knob_detent_profile COMMAND haptic_profile_tests)
 
+add_executable(haptic_motor_tests haptic_motor_tests.cpp
+    ../components/knob_core/src/control.cpp ../components/knob_core/src/reference_modes.cpp
+    ../components/knob_core/src/current_observer.cpp)
+target_include_directories(haptic_motor_tests PRIVATE ../components/knob_core/include)
+target_compile_options(haptic_motor_tests PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME haptic_closed_loop_hold COMMAND haptic_motor_tests)
+
 add_executable(diagnostic_hold_tests diagnostic_hold_tests.cpp)
 target_include_directories(diagnostic_hold_tests PRIVATE ../components/knob_app/include ../components/knob_core/include)
 target_compile_options(diagnostic_hold_tests PRIVATE -Wall -Wextra -Werror -UNDEBUG)
@@ -93,7 +115,12 @@ target_include_directories(mt6701_dma_tests PRIVATE mt6701_stubs ../components/k
 target_compile_options(mt6701_dma_tests PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME mt6701_dma_ownership COMMAND mt6701_dma_tests)
 
-add_executable(pwm_timing_tests pwm_timing_tests.cpp)
+add_executable(adc_voltage_tests adc_voltage_tests.cpp)
+target_include_directories(adc_voltage_tests PRIVATE ../components/knob_hal/include)
+target_compile_options(adc_voltage_tests PRIVATE -Wall -Wextra -Werror -UNDEBUG)
+add_test(NAME adc_voltage_precision COMMAND adc_voltage_tests)
+
+add_executable(pwm_timing_tests pwm_timing_tests.cpp ../components/knob_core/src/control.cpp)
 target_include_directories(pwm_timing_tests PRIVATE ../components/knob_hal/include ../components/knob_core/include)
 target_compile_options(pwm_timing_tests PRIVATE -Wall -Wextra -Werror -UNDEBUG)
 add_test(NAME pwm_latch_prediction COMMAND pwm_timing_tests)

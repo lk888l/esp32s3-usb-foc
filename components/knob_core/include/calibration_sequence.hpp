@@ -1,5 +1,6 @@
 #pragma once
 #include "calibration_fit.hpp"
+#include "current_offsets.hpp"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -59,6 +60,7 @@ struct CalibrationSequenceInput {
 // Runtime-only report. Pointer fields are static error strings, not a wire or
 // persistence format; persistence must explicitly copy the numeric evidence.
 struct CalibrationSequenceReport {
+    static constexpr unsigned verification_points = 6;
     CalibrationStage stage = CalibrationStage::idle;
     bool passed = false, cancelled = false, phase_check_passed = false;
     const char* error = nullptr;
@@ -66,16 +68,21 @@ struct CalibrationSequenceReport {
     unsigned forward_points = 0, reverse_points = 0, attempts = 0, verify_points = 0;
     unsigned point_index = 0;
     float point_target = 0, verification_max = 0;
+    float observed_angle = 0, observed_command = 0;
+    float mechanical_range = 0; // Latest complete averaging window for this point (mechanical rad).
+    std::array<float, verification_points> verification_errors{};
+    unsigned verification_samples = 0;
     float observed_d = 0, observed_q = 0, tracking_error = 0, saturation_fraction = 0;
     CalibrationFitResult fit_result{};
     std::array<std::array<float, 3>, 3> phase_currents{};
+    std::array<std::array<float, 3>, 3> reverse_phase_currents{};
     std::array<std::array<unsigned, 3>, 3> phase_samples{};
 };
 
 // Bounded open-angle commissioning: current is regulated in the commanded
 // stator frame, so it does not require an already trusted encoder zero.
-// Higher current is attempted only after mechanical instability or fit
-// quality failure; current/voltage/phase/feedback faults never trigger it.
+// Higher current is attempted only for mechanical instability or inadequate
+// scan accuracy; current/voltage/phase/feedback/verification faults never trigger it.
 class CalibrationSequence {
 public:
     static constexpr int64_t maximum_duration_us = 120000000;
@@ -84,7 +91,8 @@ public:
     static constexpr int64_t feedback_zero_after_us = 2000;
     static constexpr int64_t maximum_phase_age_us = 2000;
     static constexpr unsigned maximum_attempts = 3;
-    static constexpr unsigned verification_points = 6;
+    static constexpr float current_step = 1.5f;
+    static constexpr unsigned verification_points = CalibrationSequenceReport::verification_points;
     static constexpr float maximum_verification_error = .20f;
     static constexpr float maximum_mechanical_range = .0035f;
     static constexpr float electrical_speed = tau;
@@ -92,6 +100,9 @@ public:
     static constexpr int64_t settling_us = 150000;
     static constexpr int64_t averaging_us = 150000;
     static constexpr unsigned minimum_point_samples = 128;
+    static constexpr unsigned phase_windows = 3;
+    static constexpr int64_t phase_window_us = 200000;
+    static constexpr unsigned minimum_phase_samples = 256;
 
     bool start(const CalibrationPlan& plan, int64_t now_us) {
         *this = CalibrationSequence{};
@@ -111,6 +122,7 @@ public:
 
     const CalibrationCommand& command() const { return command_; }
     const CalibrationSequenceReport& report() const { return report_; }
+    bool feedback_paused() const { return recovery_zero_; }
     Calibration candidate() const { return report_.passed ? candidate_ : Calibration{}; }
     bool running() const {
         return report_.stage != CalibrationStage::idle && report_.stage != CalibrationStage::complete &&
@@ -119,7 +131,7 @@ public:
 
     // May be called when no usable ADC frame arrives. Neither elapsed wall
     // time nor a rejected sample contributes to an acceptance window.
-    const CalibrationCommand& check_timeout(int64_t now_us) {
+    KNOB_IRAM const CalibrationCommand& check_timeout(int64_t now_us) {
         if (!running()) return command_;
         if (now_us < started_us_ || now_us < last_valid_us_)
             return fail("calibration_clock_invalid");
@@ -176,7 +188,7 @@ public:
         return command_;
     }
 
-    const CalibrationCommand& tick(const CalibrationSequenceInput& input) {
+    KNOB_IRAM const CalibrationCommand& tick(const CalibrationSequenceInput& input) {
         if (!running()) return command_;
         check_timeout(input.now_us);
         if (!running()) return command_;
@@ -193,7 +205,9 @@ public:
             input.measured_phases[0] == input.measured_phases[1])
             return fail("calibration_phase_sample_invalid");
 
-        const Dq measured = park(input.currents, command_.angle);
+        // Only settled position windows need a Park transform. Retain the
+        // command that actually produced this ADC sample across transitions.
+        const float sample_angle = command_.angle;
         if (have_sample_ && input.now_us - last_valid_us_ > feedback_zero_after_us)
             clear_window();
         last_valid_us_ = input.now_us;
@@ -210,22 +224,21 @@ public:
             command_.angle = 0;
             set_current(input.now_us);
             if (input.now_us >= power_started_us_ + current_ramp_us + settling_us)
-                qualify_point(input, measured);
+                qualify_point(input, park(input.currents, sample_angle));
             break;
         case CalibrationStage::forward:
         case CalibrationStage::reverse:
         case CalibrationStage::verify: {
-            const float progress = std::clamp(static_cast<float>(input.now_us - motion_started_us_) /
-                static_cast<float>(motion_duration_us_), 0.0f, 1.0f);
-            command_.angle = motion_from_ + (report_.point_target - motion_from_) * smooth(progress);
+            command_.angle = motion_angle(input.now_us - motion_started_us_);
             set_current(input.now_us);
             if (input.now_us >= motion_started_us_ + motion_duration_us_ + settling_us &&
                 input.now_us >= power_started_us_ + current_ramp_us + settling_us)
-                qualify_point(input, measured);
+                qualify_point(input, park(input.currents, sample_angle));
             break;
         }
         case CalibrationStage::evaluate:
-            if (input.now_us - point_started_us_ >= 20000) evaluate_fit(input.now_us);
+            if (fit_.prepare_next_step() && input.now_us - point_started_us_ >= 20000)
+                evaluate_fit(input.now_us);
             break;
         default:
             break;
@@ -262,7 +275,62 @@ private:
         return std::max<int64_t>(100000, static_cast<int64_t>(
             std::abs(to - from) / electrical_speed * 1000000.0f));
     }
-    void set_current(int64_t now_us) {
+    // The fit sees both travel directions, the six checks only one. Approach
+    // each check with the same small, decaying reversals to reduce stiction.
+    // Never feed this motion into the averaging window or change the target.
+    static constexpr std::array<float, 4> approach_offsets{.30f, -.16f, .12f, 0};
+    static constexpr int64_t approach_step_us = 80000;
+    static constexpr int64_t approach_us = (approach_offsets.size() - 1) * approach_step_us;
+    // A 5/4-turn transfer with a single smoothstep used 1.298 s before
+    // the approach. Two discarded windows could then exhaust the 2 s
+    // deadline. Cruise between smooth velocity ramps on long checks only.
+    // Keep the original peak speed bound and the complete settled window.
+    static constexpr int64_t velocity_ramp_us = 120000;
+    static constexpr float cruise_speed = 1.48f * electrical_speed;
+    static_assert(cruise_speed <= 1.5f * electrical_speed);
+    static float ramp_distance(int64_t elapsed) {
+        // Integral of smoothstep velocity, in microseconds at cruise speed.
+        const float u = static_cast<float>(elapsed) / velocity_ramp_us;
+        return elapsed * u * u * (1.0f - .5f * u);
+    }
+    float travel_progress(int64_t elapsed, int64_t travel) const {
+        if (!cruise_) return smooth(static_cast<float>(elapsed) / travel);
+        const float span = static_cast<float>(travel - velocity_ramp_us);
+        if (elapsed < velocity_ramp_us) return ramp_distance(elapsed) / span;
+        if (travel - elapsed < velocity_ramp_us)
+            return 1.0f - ramp_distance(travel - elapsed) / span;
+        return static_cast<float>(elapsed - velocity_ramp_us / 2) / span;
+    }
+    void start_motion(int64_t now_us) {
+        const bool verify = report_.stage == CalibrationStage::verify;
+        motion_from_ = command_.angle;
+        motion_started_us_ = now_us;
+        motion_to_ = report_.point_target + (verify ? approach_offsets.front() : 0);
+        int64_t travel = motion_time(motion_from_, motion_to_);
+        cruise_ = false;
+        if (verify) {
+            const int64_t ramped = velocity_ramp_us + 1 + static_cast<int64_t>(
+                std::abs(motion_to_ - motion_from_) * (1000000.0f / cruise_speed));
+            // The first check and short resumes retain the original curve.
+            if (ramped >= 2 * velocity_ramp_us && ramped < travel) {
+                travel = ramped;
+                cruise_ = true;
+            }
+        }
+        motion_duration_us_ = travel + (verify ? approach_us : 0);
+    }
+    float motion_angle(int64_t elapsed) const {
+        if (elapsed >= motion_duration_us_) return report_.point_target;
+        const int64_t travel = motion_duration_us_ - (report_.stage == CalibrationStage::verify ? approach_us : 0);
+        if (elapsed < travel)
+            return motion_from_ + (motion_to_ - motion_from_) * travel_progress(elapsed, travel);
+        const int64_t local = elapsed - travel;
+        const unsigned leg = local / approach_step_us;
+        const float progress = static_cast<float>(local % approach_step_us) / approach_step_us;
+        const float from = approach_offsets[leg], to = approach_offsets[leg + 1];
+        return report_.point_target + from + (to - from) * smooth(progress);
+    }
+    KNOB_IRAM void set_current(int64_t now_us) {
         command_.current = report_.current * smooth(std::clamp(
             static_cast<float>(now_us - power_started_us_) / current_ramp_us, 0.0f, 1.0f));
         command_.voltage_mode = false;
@@ -290,24 +358,34 @@ private:
         command_.error = reason;
         return command_;
     }
-    void start_phase(unsigned index, int64_t now_us) {
+    KNOB_IRAM void start_phase(unsigned index, int64_t now_us) {
         report_.stage = CalibrationStage::phase_check;
         report_.point_index = index;
-        report_.point_target = index * tau / 3;
-        point_started_us_ = phase_ramp_started_us_ = now_us;
-        phase_filtered_ = {};
-        phase_seen_ = {};
-        phase_observed_us_.fill(now_us);
-        phase_probe_voltage_ = 0;
-        phase_probe_capped_ = false;
-        clear_window();
+        // A+, C-, B+, A-, C+, B-. Travel in 60 degree steps, including
+        // the final transition to alignment. Opposite probes are 3 apart.
+        report_.point_target = index * (tau / 6);
+        point_started_us_ = now_us;
+        restart_probe(now_us);
         command_ = {};
         command_.angle = report_.point_target;
         command_.voltage_mode = true;
         command_.reset_controller = true;
     }
+    void restart_probe(int64_t now_us) {
+        phase_ramp_started_us_ = now_us;
+        phase_filtered_ = {};
+        phase_seen_ = {};
+        phase_observed_us_.fill(now_us);
+        phase_probe_voltage_ = 0;
+        phase_probe_capped_ = false;
+        phase_completed_windows_ = 0;
+        phase_total_sums_ = {};
+        phase_total_counts_ = {};
+        clear_window();
+    }
     void start_alignment(int64_t now_us, bool before_verify) {
         report_.stage = CalibrationStage::align;
+        report_.mechanical_range = 0;
         report_.point_index = 0;
         report_.point_target = 0;
         point_started_us_ = power_started_us_ = now_us;
@@ -320,12 +398,12 @@ private:
     }
     void start_point(CalibrationStage stage, unsigned index, int64_t now_us) {
         report_.stage = stage;
+        report_.mechanical_range = 0;
         report_.point_index = index;
         report_.point_target = stage == CalibrationStage::verify ?
             (.5f + 5.0f * index) * (tau / 4) : CalibrationFit::command_angle(index);
-        point_started_us_ = motion_started_us_ = now_us;
-        motion_from_ = command_.angle;
-        motion_duration_us_ = motion_time(motion_from_, report_.point_target);
+        point_started_us_ = now_us;
+        start_motion(now_us);
         mechanically_unstable_ = false;
         electrical_tracking_bad_ = false;
         clear_window();
@@ -336,22 +414,15 @@ private:
         command_.reset_controller = true;
         clear_window();
         if (report_.stage == CalibrationStage::phase_check) {
-            phase_ramp_started_us_ = now_us;
-            phase_filtered_ = {};
-            phase_seen_ = {};
-            phase_observed_us_.fill(now_us);
-            phase_probe_voltage_ = 0;
-            phase_probe_capped_ = false;
+            restart_probe(now_us);
         } else if (report_.stage == CalibrationStage::forward || report_.stage == CalibrationStage::reverse ||
                  report_.stage == CalibrationStage::verify) {
-            motion_from_ = command_.angle;
-            motion_started_us_ = now_us;
-            motion_duration_us_ = motion_time(motion_from_, report_.point_target);
+            start_motion(now_us);
         }
         // point_started_us_ intentionally stays unchanged.
     }
 
-    void phase_tick(const CalibrationSequenceInput& input) {
+    KNOB_IRAM void phase_tick(const CalibrationSequenceInput& input) {
         command_.angle = report_.point_target;
         command_.current = 0;
         command_.voltage_mode = true;
@@ -389,39 +460,71 @@ private:
             phase_sums_[phase] += input.currents[phase];
             ++phase_counts_[phase];
         }
-        if (input.now_us - phase_window_started_us_ < 200000 ||
-            *std::min_element(phase_counts_.begin(), phase_counts_.end()) < 256) return;
-        const unsigned vector = report_.point_index;
-        for (unsigned phase = 0; phase < 3; ++phase) {
-            report_.phase_currents[vector][phase] = phase_sums_[phase] / phase_counts_[phase];
-            report_.phase_samples[vector][phase] = phase_counts_[phase];
-        }
-        const auto& means = report_.phase_currents[vector];
-        const float primary = means[vector];
+        if (input.now_us - phase_window_started_us_ < phase_window_us ||
+            *std::min_element(phase_counts_.begin(), phase_counts_.end()) < minimum_phase_samples) return;
+        const unsigned vector = (2 * report_.point_index) % 3; // A, C, B
+        const bool reverse = (report_.point_index & 1U) != 0;
+        const float sign = reverse ? -1.0f : 1.0f;
+        auto& means = reverse ? report_.reverse_phase_currents[vector] : report_.phase_currents[vector];
+        for (unsigned phase = 0; phase < 3; ++phase)
+            means[phase] = phase_sums_[phase] / phase_counts_[phase];
+        // Require raw excitation, polarity and current bounds in EVERY
+        // window. A single noisy 200 ms interval cannot set the ratio.
+        const float primary = sign * means[vector];
         if (primary < .02f) { fail("calibration_phase_excitation"); return; }
         if (primary > plan_.max_current) {
             fail("calibration_phase_current_high"); return;
         }
         for (unsigned phase = 0; phase < 3; ++phase) {
             if (phase == vector) continue;
-            if (means[phase] >= -.003f) { fail("calibration_phase_polarity"); return; }
-            if (std::abs(means[phase] + .5f * primary) > std::max(.008f, .25f * primary)) {
-                fail("calibration_phase_ratio"); return;
+            if (sign * means[phase] >= -.003f) { fail("calibration_phase_polarity"); return; }
+        }
+        for (unsigned phase = 0; phase < 3; ++phase) {
+            phase_total_sums_[phase] += phase_sums_[phase];
+            phase_total_counts_[phase] += phase_counts_[phase];
+            means[phase] = phase_total_sums_[phase] / phase_total_counts_[phase];
+        }
+        if (++phase_completed_windows_ < phase_windows) {
+            clear_window();
+            return;
+        }
+        const bool paired = report_.point_index >= 3;
+        for (unsigned phase = 0; phase < 3; ++phase) {
+            auto& count = report_.phase_samples[vector][phase];
+            count = paired ? std::min(count, phase_total_counts_[phase]) : phase_total_counts_[phase];
+        }
+        if (paired) {
+            // The odd component rejects a fixed offset per physical channel.
+            // Neither polarity can borrow excitation, sign or fresh samples
+            // from the other. Reject a large even component independently.
+            const auto& positive = report_.phase_currents[vector];
+            const auto& negative = report_.reverse_phase_currents[vector];
+            const float response = .5f * (positive[vector] - negative[vector]);
+            for (unsigned phase = 0; phase < 3; ++phase) {
+                if (.5f * std::abs(positive[phase] + negative[phase]) > CurrentOffsetLimits{}.maximum_drift_a) {
+                    fail("calibration_phase_asymmetry"); return;
+                }
+                if (phase == vector) continue;
+                const float secondary = .5f * (positive[phase] - negative[phase]);
+                if (std::abs(secondary + .5f * response) > std::max(.008f, .25f * response)) {
+                    fail("calibration_phase_ratio"); return;
+                }
             }
         }
-        if (vector < 2) start_phase(vector + 1, input.now_us);
+        if (report_.point_index < 5) start_phase(report_.point_index + 1, input.now_us);
         else {
             report_.phase_check_passed = true;
             start_alignment(input.now_us, false);
         }
     }
 
-    void qualify_point(const CalibrationSequenceInput& input, Dq measured) {
+    KNOB_IRAM void qualify_point(const CalibrationSequenceInput& input, Dq measured) {
         window_.add(input, measured, report_.voltage_limit);
         if (window_.count < minimum_point_samples || input.now_us - window_.started_us < averaging_us) return;
         const float tolerance = std::max(.008f, .15f * report_.current);
         const float d = window_.d_sum / window_.count;
         const float q = window_.q_sum / window_.count;
+        report_.mechanical_range = window_.maximum - window_.minimum;
         report_.observed_d = d;
         report_.observed_q = q;
         report_.tracking_error = std::max(std::abs(d - report_.current), std::abs(q));
@@ -439,19 +542,24 @@ private:
             return;
         }
         electrical_tracking_bad_ = false;
-        if (window_.maximum - window_.minimum > maximum_mechanical_range) {
+        if (report_.mechanical_range > maximum_mechanical_range) {
             mechanically_unstable_ = true;
             window_ = {};
             return;
         }
         const float angle = window_.angle();
+        report_.observed_angle = angle;
+        report_.observed_command = report_.point_target;
         if (report_.stage == CalibrationStage::align) {
             start_point(align_before_verify_ ? CalibrationStage::verify : CalibrationStage::forward, 0, input.now_us);
             return;
         }
         if (report_.stage == CalibrationStage::verify) {
-            const float error = std::abs(CalibrationFit::verify_point(candidate_, report_.point_target, angle));
+            const float signed_error = CalibrationFit::verify_point(candidate_, report_.point_target, angle);
+            const float error = std::abs(signed_error);
             if (!std::isfinite(error)) { fail("calibration_verification_invalid"); return; }
+            report_.verification_errors[report_.point_index] = signed_error;
+            report_.verification_samples = report_.point_index + 1;
             report_.verification_max = std::max(report_.verification_max, error);
             if (error > maximum_verification_error) { fail("calibration_verification"); return; }
             ++report_.verify_points;
@@ -464,6 +572,7 @@ private:
             return;
         }
         const bool reverse = report_.stage == CalibrationStage::reverse;
+        if (window_.saturated * 2 >= window_.count) scan_saturated_ = true;
         if (!fit_.add(reverse, report_.point_index, angle)) {
             fail(fit_.collection_error() ? fit_.collection_error() : "calibration_point_invalid"); return;
         }
@@ -485,16 +594,18 @@ private:
     bool retry(int64_t now_us) {
         if (report_.attempts >= maximum_attempts || report_.current >= plan_.max_current - .00001f)
             return false;
-        report_.current = std::min(plan_.max_current, report_.current * 1.5f);
+        report_.current = std::min(plan_.max_current, report_.current * current_step);
         ++report_.attempts;
         report_.forward_points = report_.reverse_points = report_.verify_points = 0;
         report_.verification_max = 0;
+        scan_saturated_ = false;
+        report_.fit_result.calibration.valid = false;
         fit_.reset();
         candidate_ = {};
         start_alignment(now_us, false);
         return true;
     }
-    void evaluate_fit(int64_t now_us) {
+    KNOB_IRAM void evaluate_fit(int64_t now_us) {
         report_.fit_result = fit_.evaluate();
         if (!report_.fit_result.valid()) {
             const char* error = report_.fit_result.error ? report_.fit_result.error : "calibration_fit_invalid";
@@ -504,6 +615,11 @@ private:
             fail(error);
             return;
         }
+        // A valid scan can still have larger local errors than the independent
+        // check allows. Use a full step of available current headroom before
+        // seeing any check point. Fixed-current plans stay fixed.
+        if (!scan_saturated_ && report_.fit_result.residual_max > maximum_verification_error &&
+            report_.current * current_step <= plan_.max_current && retry(now_us)) return;
         candidate_ = report_.fit_result.calibration;
         // The fitted candidate is not an accepted calibration until the new
         // held-out points pass. Report numeric fit evidence meanwhile.
@@ -519,17 +635,21 @@ private:
     Window window_{};
     std::array<float, 3> phase_sums_{};
     std::array<unsigned, 3> phase_counts_{};
+    std::array<float, 3> phase_total_sums_{};
+    std::array<unsigned, 3> phase_total_counts_{};
+    unsigned phase_completed_windows_ = 0;
     std::array<float, 3> phase_filtered_{};
     std::array<bool, 3> phase_seen_{};
     std::array<int64_t, 3> phase_observed_us_{};
     int64_t started_us_ = 0, last_valid_us_ = 0, point_started_us_ = 0;
     int64_t phase_ramp_started_us_ = 0, phase_window_started_us_ = 0, power_started_us_ = 0;
     int64_t motion_started_us_ = 0, motion_duration_us_ = 100000;
-    float motion_from_ = 0;
+    float motion_from_ = 0, motion_to_ = 0;
     float phase_probe_voltage_ = 0;
     bool have_sample_ = false, recovery_zero_ = false, align_before_verify_ = false;
     bool mechanically_unstable_ = false;
     bool electrical_tracking_bad_ = false;
+    bool scan_saturated_ = false, cruise_ = false;
     bool phase_probe_capped_ = false;
 };
 

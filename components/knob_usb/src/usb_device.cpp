@@ -1,5 +1,5 @@
 #include "usb_device.hpp"
-#include "wheel_tracker.hpp"
+#include "scroll_output.hpp"
 #include "app_task.hpp"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
@@ -13,45 +13,45 @@
 #include <cstdio>
 
 namespace {
-// Windows mouhid requires pointer axes in the mouse collection. These fields
-// are always zero; the signed relative wheel is the only generated input.
-constexpr uint8_t wheel_descriptor[] = {
-    0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00,
-    0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01,
-    0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x03,
-    0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38,
-    0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x03,
-    0x81, 0x06, 0xc0, 0xc0,
-};
+namespace tp = knob::usb::touchpad;
+constexpr uint16_t hid_packet_size = 32;
+static_assert(hid_packet_size >= tp::max_input_wire_size && CFG_TUD_HID_EP_BUFSIZE >= tp::max_feature_wire_size);
 constexpr tusb_desc_device_t device_descriptor = {
     .bLength = sizeof(tusb_desc_device_t), .bDescriptorType = TUSB_DESC_DEVICE,
     .bcdUSB = 0x0200, .bDeviceClass = TUSB_CLASS_MISC,
     .bDeviceSubClass = MISC_SUBCLASS_COMMON, .bDeviceProtocol = MISC_PROTOCOL_IAD,
     .bMaxPacketSize0 = 64, .idVendor = 0x303a, .idProduct = 0x4005,
-    .bcdDevice = 0x0101, .iManufacturer = 1, .iProduct = 2,
+    .bcdDevice = 0x0103, .iManufacturer = 1, .iProduct = 2,
     .iSerialNumber = 3, .bNumConfigurations = 1,
 };
 constexpr uint8_t configuration_descriptor[] = {
     TUD_CONFIG_DESCRIPTOR(1, 3, 0, TUD_CONFIG_DESC_LEN + TUD_CDC_DESC_LEN + TUD_HID_DESC_LEN, 0, 100),
     TUD_CDC_DESCRIPTOR(0, 4, 0x81, 8, 0x02, 0x82, 64),
-    TUD_HID_DESCRIPTOR(2, 5, HID_ITF_PROTOCOL_NONE, sizeof(wheel_descriptor), 0x83, 8, 1),
+    TUD_HID_DESCRIPTOR(2, 5, HID_ITF_PROTOCOL_NONE, tp::report_descriptor.size(), 0x83, hid_packet_size, 1),
 };
 char serial_number[13]{};
-const char* strings[] = {"\x09\x04", "SmartKnob", "SmartKnob S3 Wheel", serial_number,
-                         "SmartKnob Configuration", "SmartKnob Mouse Wheel"};
+const char* strings[] = {"\x09\x04", "SmartKnob", "SmartKnob S3 Scroll", serial_number,
+                         "SmartKnob Configuration", "SmartKnob Touchpad and Wheel"};
 struct EncoderInput { float angle = 0; int64_t timestamp = 0; bool valid = false; };
 EncoderInput encoder_input;
 portMUX_TYPE encoder_mux = portMUX_INITIALIZER_UNLOCKED;
 SemaphoreHandle_t wheel_mutex = nullptr;
-knob::usb::WheelTracker tracker;
+knob::usb::ScrollOutput scroll;
 knob::usb::WheelStatus status;
-std::atomic<uint32_t> usb_epoch{0};
 std::atomic<bool> request_bootloader{false};
 uint32_t baud = 115200;
 bool previous_dtr = false;
 bool installed = false;
 
-void device_event(tinyusb_event_t*, void*) { usb_epoch.fetch_add(1); }
+void device_event(tinyusb_event_t* event, void*) {
+    xSemaphoreTake(wheel_mutex, portMAX_DELAY);
+    if (event->id == TINYUSB_EVENT_ATTACHED || event->id == TINYUSB_EVENT_DETACHED)
+        scroll.reset_host();
+    else
+        scroll.cancel(); // Suspend/resume: the same host may still need a lift.
+    status.ready = false;
+    xSemaphoreGive(wheel_mutex);
+}
 void line_coding(int, cdcacm_event_t* event) {
     baud = event->line_coding_changed_data.p_line_coding->bit_rate;
 }
@@ -66,35 +66,19 @@ public:
 private:
     void main() override {
         TickType_t wake = xTaskGetTickCount();
-        uint32_t epoch = usb_epoch.load();
-        int64_t blocked_since = 0;
+
         while (!should_exit()) {
             EncoderInput input;
             portENTER_CRITICAL(&encoder_mux); input = encoder_input; portEXIT_CRITICAL(&encoder_mux);
             const int64_t now = esp_timer_get_time();
             xSemaphoreTake(wheel_mutex, portMAX_DELAY);
-            const uint32_t next_epoch = usb_epoch.load();
-            if (epoch != next_epoch) { tracker.reset(); epoch = next_epoch; }
             status.mounted = tud_mounted(); status.suspended = tud_suspended();
-            status.ready = status.enabled && status.mounted && !status.suspended &&
-                knob::usb::input_allowed.load(std::memory_order_relaxed) && input.valid &&
-                input.timestamp > 0 && now - input.timestamp <= knob::usb::WheelTracker::maximum_gap_us;
-            tracker.update(input.angle, input.timestamp, status.ready);
-            if (!status.ready) blocked_since = 0;
-            else if (!tud_hid_ready()) {
-                if (!blocked_since) blocked_since = now;
-                if (now - blocked_since > 20000) tracker.reset();
-            } else {
-                // Also rebase on the first ready iteration after a long stall.
-                if (blocked_since && now - blocked_since > 20000) tracker.reset();
-                blocked_since = 0;
-                const int8_t ticks = tracker.pending();
-                const int8_t report[] = {0, 0, 0, ticks};
-                if (ticks && tud_hid_report(0, report, sizeof(report))) {
-                    tracker.sent(ticks); ++status.reports;
-                    status.steps += ticks < 0 ? -ticks : ticks;
-                }
-            }
+            const bool allow = status.enabled && status.mounted && !status.suspended && input.valid &&
+                knob::usb::input_allowed.load(std::memory_order_relaxed);
+            status.ready = scroll.poll(input.angle, input.timestamp, now, allow, tud_hid_ready(),
+                [](uint8_t id, std::span<const uint8_t> report) {
+                    return tud_hid_report(id, report.data(), report.size());
+                });
             xSemaphoreGive(wheel_mutex);
             vTaskDelayUntil(&wake, pdMS_TO_TICKS(1));
         }
@@ -102,9 +86,22 @@ private:
 } worker;
 }
 
-extern "C" const uint8_t* tud_hid_descriptor_report_cb(uint8_t) { return wheel_descriptor; }
-extern "C" uint16_t tud_hid_get_report_cb(uint8_t, uint8_t, hid_report_type_t, uint8_t*, uint16_t) { return 0; }
-extern "C" void tud_hid_set_report_cb(uint8_t, uint8_t, hid_report_type_t, const uint8_t*, uint16_t) {}
+extern "C" const uint8_t* tud_hid_descriptor_report_cb(uint8_t) { return tp::report_descriptor.data(); }
+extern "C" uint16_t tud_hid_get_report_cb(uint8_t instance, uint8_t id, hid_report_type_t type,
+                                         uint8_t* buffer, uint16_t size) {
+    if (instance || type != HID_REPORT_TYPE_FEATURE) return 0;
+    xSemaphoreTake(wheel_mutex, portMAX_DELAY);
+    const auto n = scroll.get_feature(id, {buffer, size});
+    xSemaphoreGive(wheel_mutex);
+    return n;
+}
+extern "C" void tud_hid_set_report_cb(uint8_t instance, uint8_t id, hid_report_type_t type,
+                                     const uint8_t* buffer, uint16_t size) {
+    if (instance || type != HID_REPORT_TYPE_FEATURE) return;
+    xSemaphoreTake(wheel_mutex, portMAX_DELAY);
+    scroll.set_feature(id, {buffer, size});
+    xSemaphoreGive(wheel_mutex);
+}
 
 namespace knob::usb {
 bool initialize() {
@@ -169,14 +166,23 @@ void publish_encoder(float angle, int64_t timestamp_us, bool valid) {
 }
 void set_wheel_enabled(bool enabled) {
     xSemaphoreTake(wheel_mutex, portMAX_DELAY);
-    if (status.enabled != enabled) { tracker.reset(); status.ready = false; }
+    if (status.enabled != enabled) { scroll.cancel(); status.ready = false; }
     status.enabled = enabled;
+    xSemaphoreGive(wheel_mutex);
+}
+void set_wheel_gain(float gain) {
+    xSemaphoreTake(wheel_mutex, portMAX_DELAY);
+    scroll.set_gain(gain);
     xSemaphoreGive(wheel_mutex);
 }
 WheelStatus wheel_status() {
     if (!wheel_mutex) return {};
     xSemaphoreTake(wheel_mutex, portMAX_DELAY);
-    const auto result = status;
+    auto result = status;
+    result.touchpad_mode = scroll.touchpad_mode();
+    result.surface_enabled = scroll.surface_enabled();
+    result.resolution_multiplier = scroll.mouse_multiplier();
+    result.gain = scroll.gain(); result.reports = scroll.reports(); result.steps = scroll.steps();
     xSemaphoreGive(wheel_mutex);
     return result;
 }

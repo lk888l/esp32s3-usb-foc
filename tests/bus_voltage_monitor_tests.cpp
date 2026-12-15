@@ -47,7 +47,59 @@ esp_err_t adc_cali_raw_to_voltage(adc_cali_handle_t handle, int raw, int* mv) {
 }
 int64_t esp_timer_get_time() { return now_us; }
 
+static void check_median() {
+    using namespace knob;
+    BusVoltageMedian filter;
+    int64_t at = 10000;
+    auto reading = [&at](int mv) {
+        at += BusVoltageMonitor::sample_period_us;
+        BusVoltageSample r;
+        r.timestamp_us = at;
+        r.millivolts = mv;
+        r.raw = mv + 200;
+        r.volts = .011f * mv;
+        r.valid = true;
+        r.error = ESP_OK;
+        return r;
+    };
+    assert(filter.push(reading(1046)).comparisons == 0);
+    const auto last = filter.push(reading(1045));
+    const auto dip = filter.push(reading(981));
+    assert(dip.timestamp_us == last.timestamp_us && dip.raw == last.raw && dip.volts == last.volts);
+    assert(dip.comparisons == 2 && dip.raw_steps == 1 && dip.filtered_steps == 0);
+    const auto normal = filter.push(reading(1046));
+    assert(normal.raw_steps == 2 && normal.filtered_steps == 0 && normal.millivolts == 1045);
+    const auto high = filter.push(reading(1120));
+    assert(high.raw_steps == 3 && high.filtered_steps == 0 && high.millivolts == 1046);
+    // The second high reading confirms a real change, with its own timestamp.
+    const auto changed = filter.push(reading(1119));
+    assert(changed.raw_steps == 3 && changed.filtered_steps == 1 && changed.millivolts == 1119);
+    assert(changed.timestamp_us == at);
+    filter.push(reading(880));
+    const auto low = filter.push(reading(879));
+    assert(low.filtered_steps == 2 && low.millivolts == 880);
+    assert(low.timestamp_us == at - BusVoltageMonitor::sample_period_us);
+    assert(!low.usable(low.timestamp_us + BusVoltageSample::max_age_us + 1));
+
+    for (auto error : {ESP_ERR_INVALID_RESPONSE, ESP_ERR_TIMEOUT}) {
+        auto bad = reading(0);
+        bad.valid = false;
+        bad.error = error;
+        const auto failed = filter.push(bad);
+        assert(!failed.usable(at) && failed.error == error && failed.timestamp_us == at);
+        const auto fresh = filter.push(reading(1046));
+        assert(fresh.timestamp_us == at && fresh.millivolts == 1046);
+        filter.push(reading(1046));
+    }
+    at += 20000;
+    assert(filter.push(reading(880)).millivolts == 880);
+    assert(filter.push(reading(881)).millivolts == 881);
+    at -= 10000;
+    assert(filter.push(reading(1040)).millivolts == 1040);
+}
+
 int main() {
+    check_median();
     using knob::BusVoltageMonitor;
     {
         BusVoltageMonitor monitor;

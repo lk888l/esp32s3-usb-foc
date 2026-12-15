@@ -25,6 +25,21 @@ int main() {
     assert(!plan(ConfigState::active,c,1u<<9) && !change.output);
     patch=bank;patch[8].position+=1;
     assert(!plan(ConfigState::active,c,1u<<8) && !change.reference_feel && !change.output);
+    // A nominal voltage edit on a live-bus board used to discard verified
+    // calibration and send the next one-click start through a full alignment.
+    auto nominal = c; nominal.bus_voltage = 12;
+    assert(plan(ConfigState::active, nominal, 0)); // Electrical edits still require idle.
+    assert(!plan(ConfigState::idle, nominal, 0) && change.electrical);
+    assert(!invalidates_calibration(c, nominal, true));
+    assert(invalidates_calibration(c, nominal, false));
+    for (bool sensing : {false, true}) {
+        auto gain = c; gain.sense_gain = .3f;
+        assert(invalidates_calibration(c, gain, sensing));
+        assert(invalidates_calibration(nominal, gain, sensing));
+        auto feel = c; feel.mode = Mode::detents; feel.damping = .025f;
+        assert(!invalidates_calibration(c, feel, sensing));
+        assert(!invalidates_calibration(c, c, sensing));
+    }
     auto next=c;next.current_limit=.2f;
     assert(!plan(ConfigState::active,next,0) && change.current && change.output);
 

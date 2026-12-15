@@ -29,6 +29,10 @@ public:
     static constexpr int expected_pole_pairs = 7;
     static constexpr unsigned points_per_electrical_turn = 4;
     static constexpr unsigned point_count = expected_pole_pairs * points_per_electrical_turn + 1;
+    // Keep the 90-degree spacing but sample a quarter step off the axes.
+    // The axis-aligned grid repeatedly sampled the same phase of the bench
+    // motor's position error. The original mid-step checks remain held out.
+    static constexpr float scan_origin = tau / (4 * points_per_electrical_turn);
     static constexpr float maximum_pole_pair_relative_error = .03f;
     static constexpr float maximum_residual_rms = .12f;
     static constexpr float maximum_residual = .35f;
@@ -39,7 +43,7 @@ public:
     static constexpr float minimum_concentration = .90f;
 
     static constexpr float command_angle(unsigned index) {
-        return index * (tau / points_per_electrical_turn);
+        return scan_origin + index * (tau / points_per_electrical_turn);
     }
 
     void reset() { *this = {}; }
@@ -65,6 +69,18 @@ public:
     unsigned reverse_count() const { return counts_[1]; }
     const char* collection_error() const { return collection_error_; }
 
+    // Spread the circular fit across the existing 20 ms zero-output hold.
+    // On the S3 even the first calls to atan2, fmod, remainder and hypot
+    // together took longer than a 200 us tick. A completed scan is immutable.
+    // Offline callers can still evaluate synchronously at any point.
+    static constexpr unsigned preparation_steps = point_count + 4;
+    KNOB_IRAM bool prepare_next_step() {
+        if (collection_error_ || counts_[0] != point_count || counts_[1] != point_count) return true;
+        if (circular_.step < preparation_steps && !advance(circular_))
+            collection_error_ = "calibration_point_invalid";
+        return collection_error_ || circular_.step == preparation_steps;
+    }
+
     // Residual for a NEW held-out alignment point, in electrical radians.
     // This checks position agreement, not current calibration or torque.
     static float verify_point(const Calibration& calibration, float electrical_command,
@@ -78,7 +94,7 @@ public:
                             electrical_command - calibration.electrical_zero);
     }
 
-    CalibrationFitResult evaluate() const {
+    KNOB_IRAM CalibrationFitResult evaluate() const {
         CalibrationFitResult result;
         if (collection_error_) { result.error = collection_error_; return result; }
         if (counts_[0] != point_count || counts_[1] != point_count) return result;
@@ -106,34 +122,21 @@ public:
         // Reference subtraction keeps the fit accurate after many accumulated
         // turns. It also retains pole slips: only the final zero is circular;
         // residuals and paired hysteresis NEVER wrap away an extra 2*pi.
-        const float anchor = angles_[0][0];
-        std::array<std::array<float, point_count>, 2> phases{};
-        std::array<float, 2> sine{}, cosine{};
-        for (unsigned pass = 0; pass < 2; ++pass) {
-            for (unsigned index = 0; index < point_count; ++index) {
-                const float phase = direction * expected_pole_pairs * (angles_[pass][index] - anchor) -
-                                    command_angle(index);
-                if (!std::isfinite(phase)) { result.error = "calibration_point_invalid"; return result; }
-                phases[pass][index] = phase;
-                sine[pass] += std::sin(phase);
-                cosine[pass] += std::cos(phase);
-            }
+        auto fit = circular_;
+        while (fit.step < preparation_steps) {
+            if (!advance(fit)) { result.error = "calibration_point_invalid"; return result; }
         }
-        const float forward_mean = std::atan2(sine[0], cosine[0]);
-        const float reverse_mean = std::atan2(sine[1], cosine[1]);
-        const float mean = std::atan2(sine[0] + sine[1], cosine[0] + cosine[1]);
-        const float base_zero = positive_angle(direction * expected_pole_pairs * anchor);
-        result.forward_zero = positive_angle(base_zero + forward_mean);
-        result.reverse_zero = positive_angle(base_zero + reverse_mean);
-        result.calibration.electrical_zero = positive_angle(base_zero + mean);
-        result.direction_difference = std::abs(signed_angle(forward_mean - reverse_mean));
-        result.concentration = std::hypot(sine[0] + sine[1], cosine[0] + cosine[1]) / (2 * point_count);
+        result.forward_zero = fit.forward_zero;
+        result.reverse_zero = fit.reverse_zero;
+        result.calibration.electrical_zero = fit.zero;
+        result.direction_difference = fit.difference;
+        result.concentration = fit.concentration;
         float squared_residual = 0;
         for (unsigned index = 0; index < point_count; ++index) {
             result.hysteresis_max = std::max(result.hysteresis_max,
                 std::abs(direction * expected_pole_pairs * (angles_[0][index] - angles_[1][index])));
             for (unsigned pass = 0; pass < 2; ++pass) {
-                const float residual = phases[pass][index] - mean;
+                const float residual = phase_at(direction, pass, index) - fit.mean;
                 squared_residual += residual * residual;
                 result.residual_max = std::max(result.residual_max, std::abs(residual));
             }
@@ -165,6 +168,49 @@ public:
     }
 
 private:
+    struct CircularFit {
+        std::array<float, 2> sine{}, cosine{};
+        float forward_mean = 0, reverse_mean = 0, mean = 0;
+        float forward_zero = 0, reverse_zero = 0, zero = 0;
+        float difference = 0, concentration = 0;
+        unsigned step = 0;
+    } circular_;
+
+    float phase_at(int direction, unsigned pass, unsigned index) const {
+        return direction * expected_pole_pairs * (angles_[pass][index] - angles_[0][0]) -
+               (command_angle(index) - scan_origin);
+    }
+    KNOB_IRAM bool advance(CircularFit& fit) const {
+        // evaluate() rejects disagreement between the span and either slope
+        // before using the circular statistics.
+        const int direction = angles_[0].back() > angles_[0].front() ? 1 : -1;
+        auto& sine = fit.sine;
+        auto& cosine = fit.cosine;
+        if (fit.step < point_count) {
+            for (unsigned pass = 0; pass < 2; ++pass) {
+                const float phase = phase_at(direction, pass, fit.step);
+                if (!std::isfinite(phase)) return false;
+                sine[pass] += std::sin(phase);
+                cosine[pass] += std::cos(phase);
+            }
+        } else if (fit.step == point_count) {
+            fit.forward_mean = std::atan2(sine[0], cosine[0]);
+            fit.reverse_mean = std::atan2(sine[1], cosine[1]);
+            fit.mean = std::atan2(sine[0] + sine[1], cosine[0] + cosine[1]);
+        } else if (fit.step == point_count + 1) {
+            const float base = positive_angle(direction * expected_pole_pairs * angles_[0][0] - scan_origin);
+            fit.forward_zero = positive_angle(base + fit.forward_mean);
+            fit.reverse_zero = positive_angle(base + fit.reverse_mean);
+            fit.zero = positive_angle(base + fit.mean);
+        } else if (fit.step == point_count + 2) {
+            fit.difference = std::abs(signed_angle(fit.forward_mean - fit.reverse_mean));
+        } else {
+            fit.concentration = std::hypot(sine[0] + sine[1], cosine[0] + cosine[1]) / (2 * point_count);
+        }
+        ++fit.step;
+        return true;
+    }
+
     std::array<std::array<float, point_count>, 2> angles_{};
     std::array<std::array<bool, point_count>, 2> present_{};
     std::array<unsigned, 2> counts_{};

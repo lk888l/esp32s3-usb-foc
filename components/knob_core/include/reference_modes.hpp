@@ -42,7 +42,9 @@ bool migrate_reference_modes(const ReferenceModeBankV1& old, ReferenceModeBank& 
 // Invalid indices return the harmless Custom default; validation rejects them.
 const ReferenceModeConfig& default_reference_config(int preset);
 ReferenceModeBank default_reference_modes();
-const char* validate_reference_config(const ReferenceModeConfig& config, int preset);
+// The first active tick binds and validates the preset at the rotor's
+// post-offset position. Keep this one-time path within the control budget.
+KNOB_IRAM const char* validate_reference_config(const ReferenceModeConfig& config, int preset);
 bool same_reference_config(const ReferenceModeConfig& left, const ReferenceModeConfig& right);
 
 // Default RollerCAN SmartKnob presets, in sensor mechanical coordinates.
@@ -51,18 +53,22 @@ bool same_reference_config(const ReferenceModeConfig& left, const ReferenceModeC
 class ReferenceHaptics {
 public:
     // Configuration is validated on reset, outside the repeated control step.
-    void reset(float angle, int preset, const ReferenceModeConfig& config);
+    KNOB_IRAM void reset(float angle, int preset, const ReferenceModeConfig& config);
     void reconfigure(float angle, int preset, const ReferenceModeConfig& previous,
                      const ReferenceModeConfig& next);
+    KNOB_IRAM float release_endstop(const ReferenceModeConfig& config, float angle);
     KNOB_IRAM float step(int preset, const ReferenceModeConfig& config,
-                         float angle, float velocity, float dt, float current_limit);
+                         float angle, float velocity, float dt, float current_limit,
+                         DetentResponse response = {});
     // Default wrappers retain source compatibility for old tests and callers.
     void reset(float angle, int preset);
     KNOB_IRAM float step(int preset, float angle, float velocity,
                          float dt, float current_limit);
     int position() const { return position_; }
+    float detent_strength_limit() const { return capture_.strength_limit(); }
     float sub_position() const { return sub_position_; }
 private:
+    DetentCapture capture_;
     int preset_ = -1;
     int position_ = 0;
     float center_ = 0;

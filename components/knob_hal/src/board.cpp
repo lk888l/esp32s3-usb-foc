@@ -2,6 +2,8 @@
 #include "pwm_timing.hpp"
 #include "driver/gpio.h"
 #include "esp_adc/adc_cali_scheme.h"
+#include "esp_efuse_rtc_calib.h"
+#include "curve_fitting_coefficients.h"
 #include "hal/adc_ll.h"
 #include "soc/sens_struct.h"
 #include "esp_idf_version.h"
@@ -17,6 +19,9 @@
 #include <cmath>
 #if !CONFIG_IDF_TARGET_ESP32S3 || ESP_IDF_VERSION_MAJOR != 5 || ESP_IDF_VERSION_MINOR != 5
 #error "Revalidate the PWM-synchronous ADC1 DMA adapter before changing chip or IDF series"
+#endif
+#if SOC_ADC_CALIB_CHAN_COMPENS_SUPPORTED
+#error "The shared current ADC LUT requires a target without per-channel compensation"
 #endif
 namespace knob {
 #define TRY(call) do { const esp_err_t e = (call); if (e != ESP_OK) { failed_operation_ = #call; initialization_error_ = e; return e; } } while (false)
@@ -43,7 +48,7 @@ esp_err_t Board::initialize() {
     pending_ = {half_period, half_period, half_period};
     shadow_compare_ = active_compare_ = pending_;
     minimum_compare_.store(half_period); full_duty_cycles_.store(0);
-    duty_pending_ = true; pwm_compare_valid_ = pwm_tracking_failed_ = false;
+    pending_kind_ = PendingPwm::force_low; pwm_compare_valid_ = pwm_tracking_failed_ = false;
     pwm_latch_sequence_ = pending_latch_sequence_ = 0; last_tez_us_ = last_tep_us_ = 0;
     adc_pending_ = adc_desynchronized_ = false; adc_stage_ = adc_received_ = adc_requested_stage_ = 0;
     adc_last_start_us_ = 0; pending_sample_ = {};
@@ -62,16 +67,27 @@ esp_err_t Board::initialize() {
         pattern[p].atten = ADC_ATTEN_DB_12; pattern[p].channel = scan[p];
         pattern[p].unit = ADC_UNIT_1; pattern[p].bit_width = ADC_BITWIDTH_12;
     }
-    for (int p = 0; p < 3; ++p) {
-        adc_cali_curve_fitting_config_t calibration{};
-        calibration.unit_id = ADC_UNIT_1; calibration.chan = static_cast<adc_channel_t>(3 + p);
-        calibration.atten = ADC_ATTEN_DB_12; calibration.bitwidth = ADC_BITWIDTH_12;
-        TRY(adc_cali_create_scheme_curve_fitting(&calibration, &cali_[p]));
-        for (int raw = 0; raw < 4096; ++raw) {
-            int mv = 0; TRY(adc_cali_raw_to_voltage(cali_[p], raw, &mv));
-            millivolts_[p][raw] = std::clamp(mv, 0, 5000);
-        }
+    // Use IDF's own factory data and target coefficients, not the rounded mV
+    // conversion API or a guessed layout of its opaque calibration handle.
+    const int calibration_version = esp_efuse_rtc_calib_get_ver();
+    TRY(calibration_version >= ESP_EFUSE_ADC_CALIB_VER_MIN &&
+        calibration_version <= ESP_EFUSE_ADC_CALIB_VER_MAX ? ESP_OK : ESP_ERR_NOT_SUPPORTED);
+    AdcVoltageCurve curve;
+    TRY(esp_efuse_rtc_calib_get_cal_voltage(calibration_version, ADC_UNIT_1, ADC_ATTEN_DB_12,
+        &curve.reference_raw, &curve.reference_mv));
+    adc_cali_curve_fitting_config_t calibration{};
+    calibration.unit_id = ADC_UNIT_1; calibration.chan = ADC_CHANNEL_3;
+    calibration.atten = ADC_ATTEN_DB_12; calibration.bitwidth = ADC_BITWIDTH_12;
+    cali_chars_second_step_t correction{};
+    curve_fitting_get_second_step_coeff(&calibration, &correction);
+    TRY(correction.term_num == curve.error_coefficients.size() && correction.coeff &&
+        correction.sign ? ESP_OK : ESP_ERR_NOT_SUPPORTED);
+    for (unsigned i = 0; i < correction.term_num; ++i) {
+        TRY(correction.coeff[i][1] != 0 ? ESP_OK : ESP_ERR_INVALID_STATE);
+        curve.error_coefficients[i] = static_cast<double>(correction.coeff[i][0]) /
+            correction.coeff[i][1] * correction.sign[i];
     }
+    TRY(curve.build(microvolts_) ? ESP_OK : ESP_ERR_INVALID_STATE);
     adc_continuous_config_t config{};
     config.sample_freq_hz = 83333; config.conv_mode = ADC_CONV_SINGLE_UNIT_1;
     config.format = ADC_DIGI_OUTPUT_FORMAT_TYPE2; config.pattern_num = 9; config.adc_pattern = pattern;
@@ -104,10 +120,12 @@ esp_err_t Board::initialize() {
     mcpwm_comparator_config_t trigger{};
     trigger.intr_priority = 3;
     TRY(mcpwm_new_comparator(operators_[0], &trigger, &sample_comparator_));
-    // Staggered sampling enters at -10 us and waits for its planned START;
-    // legacy same-window sampling enters at -15 us. Each measured phase still
-    // requires the full falling-edge settling and rising-edge guard budgets.
-    TRY(mcpwm_comparator_set_compare_value(sample_comparator_, staggered_sampling ? 800 : 1200));
+    // Leave 2 us more ISR preparation time for the 5 kHz constrained
+    // profile. The ADC still waits for its original START and each measured
+    // phase must meet the same falling-edge settling and rising-edge guards.
+    constexpr uint32_t lead_ticks = !staggered_sampling ? 1200 :
+        (pwm_sampling_window_constrained && control_hz == 5000 ? 960 : 800);
+    TRY(mcpwm_comparator_set_compare_value(sample_comparator_, lead_ticks));
     return ESP_OK;
 }
 esp_err_t Board::initialize_encoder() {
@@ -194,18 +212,16 @@ bool IRAM_ATTR Board::on_full(mcpwm_timer_handle_t, const mcpwm_timer_event_data
     // command between the two useful conversions: a stage-1 request waits
     // until the following TEP, then latches after the second sample's TEZ.
     // A stop/recovery command must always be able to remove drive.
-    if (b.duty_pending_) {
-        const bool pending_zero = b.pending_[0] == half_period &&
-            b.pending_[1] == half_period && b.pending_[2] == half_period;
+    if (b.pending_kind_ != PendingPwm::none) {
         const auto action = pwm_queued_action(b.pwm_latch_sequence_ + 1, b.pending_latch_sequence_,
-            pwm_command_deferred(b.adc_pending_, b.adc_stage_, false), pending_zero);
-        if (action == PwmQueuedAction::discard) b.duty_pending_ = false;
-        else if (action == PwmQueuedAction::apply && on_time) {
+            pwm_pair_protected(b.adc_pending_, b.adc_stage_), b.pending_kind_);
+        b.pending_kind_ = pwm_after_tep(b.pending_kind_, action, on_time);
+        if (action == PwmQueuedAction::apply && on_time) {
             for (int p = 0; p < 3; ++p) {
                 mcpwm_comparator_set_compare_value(b.comparators_[p], b.pending_[p]);
                 stage_pwm_force(p, b.pending_[p]);
             }
-            b.shadow_compare_ = b.pending_; b.duty_pending_ = false;
+            b.shadow_compare_ = b.pending_;
             if (!pwm_counter().down ||
                 (mcpwm_ll_intr_get_status(&MCPWM0) & MCPWM_LL_EVENT_TIMER_EMPTY(0)))
                 b.pwm_tracking_failed_ = true;
@@ -314,14 +330,14 @@ bool IRAM_ATTR Board::on_empty(mcpwm_timer_handle_t, const mcpwm_timer_event_dat
         sample.adc_window_after_mask = 7;
     }
     // Update the shadow registers just after TEZ; all three latch at the next TEZ.
-    if (b.duty_pending_) {
+    if (b.pending_kind_ != PendingPwm::none) {
         for (int p = 0; p < 3; ++p) {
             mcpwm_comparator_set_compare_value(b.comparators_[p], b.pending_[p]);
             stage_pwm_force(p, b.pending_[p]);
         }
         b.shadow_compare_ = b.pending_;
 
-        b.duty_pending_ = false;
+        b.pending_kind_ = PendingPwm::none;
     }
     portEXIT_CRITICAL_ISR(&b.mux_);
     return false;
@@ -635,8 +651,8 @@ bool IRAM_ATTR Board::publish_sample(RawSample s) {
             // Integer microvolts, using the same calibrated LUT as the task.
             // Include the reconstructed phase so rotation of the ADC pair
             // cannot conceal a sustained excess in the unmeasured phase.
-            const int32_t a = b.millivolts_[s.phase[0]][s.raw[0]] * 1000 - b.offset_uv_[s.phase[0]];
-            const int32_t c = b.millivolts_[s.phase[1]][s.raw[1]] * 1000 - b.offset_uv_[s.phase[1]];
+            const int32_t a = b.microvolts_[s.raw[0]] - b.offset_uv_[s.phase[0]];
+            const int32_t c = b.microvolts_[s.raw[1]] - b.offset_uv_[s.phase[1]];
             const int32_t peak = std::max({std::abs(a), std::abs(c), std::abs(a + c)});
             const auto level = peak >= b.absolute_trip_uv_ ? CurrentTripLevel::emergency :
                                peak >= b.peak_trip_uv_ ? CurrentTripLevel::peak :
@@ -662,9 +678,9 @@ bool IRAM_ATTR Board::publish_sample(RawSample s) {
     if (b.task_) vTaskNotifyGiveFromISR(b.task_, &wake);
     return wake == pdTRUE;
 }
-RawSample Board::sample() { portENTER_CRITICAL(&mux_); const auto s = sample_; portEXIT_CRITICAL(&mux_); return s; }
+void Board::sample(RawSample& out) { portENTER_CRITICAL(&mux_); out = sample_; portEXIT_CRITICAL(&mux_); }
 RawSample Board::trip_sample() { portENTER_CRITICAL(&mux_); const auto s = trip_sample_; portEXIT_CRITICAL(&mux_); return s; }
-float Board::volts(unsigned p, int raw) const { return millivolts_[p][std::clamp(raw, 0, 4095)] * 0.001f; }
+float Board::volts(unsigned, int raw) const { return microvolts_[std::clamp(raw, 0, 4095)] * 0.000001f; }
 void Board::set_trip(const std::array<float, 3>& zero, float gain, float amperes) {
     std::array<int32_t, 3> offsets{};
     for (int p = 0; p < 3; ++p) {
@@ -691,6 +707,16 @@ void Board::reset_trip() {
 esp_err_t Board::read_encoder(EncoderSample& sample) {
     return encoder_.read(sample);
 }
+esp_err_t Board::write_rest() {
+    if constexpr (!staggered_sampling) return write_duty({0, 0, 0});
+    portENTER_CRITICAL(&mux_);
+    const auto request = pwm_rest_request(pending_kind_, pwm_all_low(shadow_compare_, half_period));
+    if (request == PendingPwm::rest && pending_kind_ != request)
+        pending_ = {half_period, half_period, half_period};
+    pending_kind_ = request;
+    portEXIT_CRITICAL(&mux_);
+    return ESP_OK;
+}
 esp_err_t Board::write_duty(const std::array<float, 3>& duty) {
     std::array<uint32_t, 3> next{};
     const uint8_t force_mask = zero_duty_mask(duty[0], duty[1], duty[2]);
@@ -702,7 +728,9 @@ esp_err_t Board::write_duty(const std::array<float, 3>& duty) {
     if (force_mask == 7) {
         // Stop/offset paths require zero to be accepted even at the TEZ guard.
         // Queue it for the ordinary TEZ pipeline (at most two carrier cycles).
-        portENTER_CRITICAL(&mux_); pending_ = next; duty_pending_ = true; portEXIT_CRITICAL(&mux_);
+        portENTER_CRITICAL(&mux_);
+        pending_ = next; pending_kind_ = PendingPwm::force_low;
+        portEXIT_CRITICAL(&mux_);
         return ESP_OK;
     }
     if constexpr (staggered_sampling) {
@@ -711,8 +739,8 @@ esp_err_t Board::write_duty(const std::array<float, 3>& duty) {
             const uint32_t phase = pwm_counter().phase_ticks(half_period);
             const bool tez_pending = mcpwm_ll_intr_get_status(&MCPWM0) & MCPWM_LL_EVENT_TIMER_EMPTY(0);
             if (tez_pending || phase + 400 >= 2 * half_period) { portEXIT_CRITICAL(&mux_); continue; }
-            if (pwm_command_deferred(adc_pending_, adc_stage_, false)) {
-                pending_ = next; duty_pending_ = true;
+            if (pwm_pair_protected(adc_pending_, adc_stage_)) {
+                pending_ = next; pending_kind_ = PendingPwm::scheduled;
                 pending_latch_sequence_ = pwm_latch_sequence_ + 2;
                 portEXIT_CRITICAL(&mux_);
                 return ESP_OK;
@@ -721,7 +749,7 @@ esp_err_t Board::write_duty(const std::array<float, 3>& duty) {
                 mcpwm_comparator_set_compare_value(comparators_[p], next[p]);
                 stage_pwm_force(p, next[p]);
             }
-            shadow_compare_ = pending_ = next; duty_pending_ = false;
+            shadow_compare_ = pending_ = next; pending_kind_ = PendingPwm::none;
             const bool crossed = pwm_counter().phase_ticks(half_period) < phase ||
                 (mcpwm_ll_intr_get_status(&MCPWM0) & MCPWM_LL_EVENT_TIMER_EMPTY(0));
             portEXIT_CRITICAL(&mux_);
@@ -730,12 +758,13 @@ esp_err_t Board::write_duty(const std::array<float, 3>& duty) {
         }
         return ESP_ERR_TIMEOUT;
     }
-    portENTER_CRITICAL(&mux_); pending_ = next; duty_pending_ = true; portEXIT_CRITICAL(&mux_);
+    portENTER_CRITICAL(&mux_); pending_ = next; pending_kind_ = PendingPwm::scheduled; portEXIT_CRITICAL(&mux_);
     return ESP_OK;
 }
 esp_err_t Board::write_voltage(Dq voltage, float sample_electrical_angle,
-        float electrical_velocity, int64_t sample_timestamp_us, float bus_voltage,
-        std::array<float, 3>& duty, float& apply_delay_us) {
+        float electrical_velocity, const RawSample& sample, float bus_voltage,
+        std::array<float, 3>& duty, float& apply_delay_us, bool fixed_latch) {
+    const int64_t sample_timestamp_us = sample.timestamp_us;
     if (!timer_running_ || !std::isfinite(voltage.d) || !std::isfinite(voltage.q) ||
         !std::isfinite(sample_electrical_angle) || !std::isfinite(electrical_velocity) ||
         !std::isfinite(bus_voltage) || bus_voltage < 4.5f || sample_timestamp_us <= 0) {
@@ -746,6 +775,55 @@ esp_err_t Board::write_voltage(Dq voltage, float sample_electrical_angle,
     constexpr uint32_t ticks_per_us = resolution / 1000000;
     constexpr uint32_t commit_guard_ticks = (staggered_sampling ? 5 : 2) * ticks_per_us;
     const bool quiet = voltage.d == 0 && voltage.q == 0;
+    std::array<float, 3> next_duty{};
+    std::array<uint32_t, 3> next{};
+    auto prepare = [&](float horizon_s) {
+        next_duty = svpwm(voltage, wrap(sample_electrical_angle + electrical_velocity * horizon_s), bus_voltage);
+        if (quiet) next_duty = {0, 0, 0};
+        for (int p = 0; p < 3; ++p) {
+            if (!std::isfinite(next_duty[p]) || next_duty[p] < 0 || next_duty[p] > duty_ceiling ||
+                (next_duty[p] > 0 && next_duty[p] < duty_floor)) return false;
+            next[p] = std::clamp<uint32_t>(static_cast<uint32_t>(half_period * (1 - next_duty[p]) + .5f), 0, half_period);
+        }
+        return true;
+    };
+    // A stationary rotor has the same angle at any possible latch. In
+    // that case do the trigonometry once, before taking a timestamp for
+    // any direct write. Retain every TEZ, ADC-pair and stop guard below.
+    const bool invariant = electrical_velocity == 0;
+    CurrentPwmSchedule prepared{};
+    if (invariant && !prepare(0)) { enable(false); return ESP_ERR_INVALID_ARG; }
+    if constexpr (pwm_sampling_window_constrained && control_hz == 5000) {
+        if (fixed_latch) {
+            const auto schedule = current_pwm_schedule(sample.pwm_latch_sequence,
+                                                       sample.start_tick, sample.phase_skew_us);
+            // A console reply can leave less than a carrier to enqueue. In
+            // that case use the live latch prediction below, which can still
+            // write the shadow safely after the second current conversion.
+            const int64_t age_us = esp_timer_get_time() - sample_timestamp_us;
+            if (age_us < 0) { enable(false); return ESP_ERR_INVALID_ARG; }
+            if (age_us < schedule.horizon_us) {
+                if (!invariant && !prepare(schedule.horizon_us * 1e-6f)) { enable(false); return ESP_ERR_INVALID_ARG; }
+                prepared = schedule;
+                const int64_t elapsed_us = esp_timer_get_time() - sample_timestamp_us;
+                // The TEP ISR handles pair coherence and stale predictions.
+                // Keeping this section short leaves the ADC interrupt free.
+                portENTER_CRITICAL(&mux_);
+                const bool accepted = schedule.can_queue(pwm_latch_sequence_, pending_kind_);
+                if (accepted) {
+                    pending_ = next;
+                    pending_latch_sequence_ = schedule.latch;
+                    pending_kind_ = PendingPwm::scheduled;
+                }
+                portEXIT_CRITICAL(&mux_);
+                if (accepted) {
+                    duty = next_duty;
+                    apply_delay_us = schedule.horizon_us - elapsed_us;
+                    return ESP_OK;
+                }
+            }
+        }
+    }
     // This API and MCPWM ISRs belong to the same motor-task core. No task can
     // run between IDF clearing TEZ status and our on_empty callback completing.
     // Keep trigonometry outside the critical section and retry if a TEZ was
@@ -757,29 +835,27 @@ esp_err_t Board::write_voltage(Dq voltage, float sample_electrical_angle,
         const int64_t captured_us = esp_timer_get_time();
         const uint32_t phase = pwm_counter().phase_ticks(half_period);
         const bool pending_after = mcpwm_ll_intr_get_status(&MCPWM0) & MCPWM_LL_EVENT_TIMER_EMPTY(0);
-        const bool deferred = staggered_sampling && pwm_command_deferred(adc_pending_, adc_stage_, quiet);
+        const bool deferred = staggered_sampling && pwm_pair_protected(adc_pending_, adc_stage_);
+        const bool forced = fixed_latch && pending_kind_ == PendingPwm::force_low;
         portEXIT_CRITICAL(&mux_);
+        if (forced) return ESP_ERR_TIMEOUT;
         if (pending != pending_after || phase + commit_guard_ticks >= period_ticks) continue;
         if constexpr (staggered_sampling) { if (pending) continue; }
         if (captured_us < sample_timestamp_us) { enable(false); return ESP_ERR_INVALID_ARG; }
         const float delay_us = static_cast<float>(staggered_sampling ? pwm_staggered_latch_delay_ticks(phase, half_period, deferred) :
             pwm_latch_delay_ticks(phase, pending, half_period)) / ticks_per_us;
-        const float horizon_s = (static_cast<float>(captured_us - sample_timestamp_us) + delay_us) * 1e-6f;
-        auto next_duty = svpwm(voltage, wrap(sample_electrical_angle + electrical_velocity * horizon_s), bus_voltage);
-        if (quiet) next_duty = {0, 0, 0};
-        std::array<uint32_t, 3> next{};
-        for (int p = 0; p < 3; ++p) {
-            if (!std::isfinite(next_duty[p]) || next_duty[p] < 0 || next_duty[p] > duty_ceiling ||
-                (next_duty[p] > 0 && next_duty[p] < duty_floor)) {
-                enable(false); return ESP_ERR_INVALID_ARG;
-            }
-            next[p] = std::clamp<uint32_t>(static_cast<uint32_t>(half_period * (1 - next_duty[p]) + .5f), 0, half_period);
+        const float horizon_us = static_cast<float>(captured_us - sample_timestamp_us) + delay_us;
+        const bool reuse = staggered_sampling && fixed_latch && prepared.horizon_us > 0 &&
+            prepared.matches_direct(sequence, deferred, horizon_us);
+        if (!invariant && !reuse) {
+            if (!prepare(horizon_us * 1e-6f)) { enable(false); return ESP_ERR_INVALID_ARG; }
+            prepared = {sequence + (deferred ? 2U : 1U), horizon_us};
         }
         portENTER_CRITICAL(&mux_);
         const int64_t commit_us = esp_timer_get_time();
         const uint32_t current_phase = pwm_counter().phase_ticks(half_period);
         const bool current_pending = mcpwm_ll_intr_get_status(&MCPWM0) & MCPWM_LL_EVENT_TIMER_EMPTY(0);
-        const bool current_deferred = staggered_sampling && pwm_command_deferred(adc_pending_, adc_stage_, quiet);
+        const bool current_deferred = staggered_sampling && pwm_pair_protected(adc_pending_, adc_stage_);
         const bool same_schedule = pwm_schedule_still_valid(sequence, pwm_latch_sequence_,
             pending, current_pending, phase, current_phase, period_ticks, commit_guard_ticks,
             static_cast<uint32_t>(commit_us - captured_us), period_us, deferred, current_deferred);
@@ -787,7 +863,9 @@ esp_err_t Board::write_voltage(Dq voltage, float sample_electrical_angle,
             pending_ = next;
             if constexpr (staggered_sampling) {
                 if (deferred) {
-                    duty_pending_ = true;
+                    // A PI update remains scheduled even if its voltage
+                    // or all three quantized pulse widths happen to be zero.
+                    pending_kind_ = PendingPwm::scheduled;
                     pending_latch_sequence_ = sequence + 2;
                 }
                 else {
@@ -795,9 +873,9 @@ esp_err_t Board::write_voltage(Dq voltage, float sample_electrical_angle,
                         mcpwm_comparator_set_compare_value(comparators_[p], next[p]);
                         stage_pwm_force(p, next[p]);
                     }
-                    shadow_compare_ = next; duty_pending_ = false;
+                    shadow_compare_ = next; pending_kind_ = PendingPwm::none;
                 }
-            } else duty_pending_ = true;
+            } else pending_kind_ = PendingPwm::scheduled;
         }
         const bool crossed = staggered_sampling && same_schedule && !deferred &&
             (pwm_counter().phase_ticks(half_period) < current_phase ||
@@ -840,7 +918,7 @@ void Board::shutdown() {
         if (generators_[p]) { mcpwm_del_generator(generators_[p]); generators_[p] = nullptr; }
         if (comparators_[p]) { mcpwm_del_comparator(comparators_[p]); comparators_[p] = nullptr; }
         if (operators_[p]) { mcpwm_del_operator(operators_[p]); operators_[p] = nullptr; }
-        if (cali_[p]) { adc_cali_delete_scheme_curve_fitting(cali_[p]); cali_[p] = nullptr; }
+
     }
     if (timer_) { mcpwm_del_timer(timer_); timer_ = nullptr; }
     encoder_.shutdown();

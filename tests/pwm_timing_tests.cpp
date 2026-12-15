@@ -1,3 +1,4 @@
+#include "control.hpp"
 #include "pwm_timing.hpp"
 #include <cassert>
 using namespace knob;
@@ -197,12 +198,11 @@ int main() {
     // Stage 1 protects the carrier between useful conversions. The TEP queue
     // skips +25 us, writes at +75 us, and latches at +100 us. Prediction must
     // include that extra 50 us even for a command arriving after the first TEP.
-    assert(pwm_command_deferred(true, 1, false));
-    assert(!pwm_command_deferred(false, 1, false));
-    assert(!pwm_command_deferred(true, 0, false));
-    assert(!pwm_command_deferred(true, 2, false));
-    assert(!pwm_command_deferred(true, 3, false));
-    assert(!pwm_command_deferred(true, 1, true));
+    assert(pwm_pair_protected(true, 1));
+    assert(!pwm_pair_protected(false, 1));
+    assert(!pwm_pair_protected(true, 0));
+    assert(!pwm_pair_protected(true, 2));
+    assert(!pwm_pair_protected(true, 3));
     assert(pwm_staggered_latch_delay_ticks(960, 2000, true) == 7040); // +12 -> +100 us
     assert(pwm_staggered_latch_delay_ticks(3200, 2000, true) == 4800); // +40 -> +100 us
     assert(pwm_staggered_latch_delay_ticks(960, 2000, false) == 3040); // normal +12 -> +50 us
@@ -217,19 +217,97 @@ int main() {
     assert(!pwm_schedule_still_valid(5, 5, false, false, 960, 1040, 4000, 400, 1, 50, false, true));
     // The queue owns one intended latch generation. A late ADC slot cannot
     // release an old angle prediction for application a carrier later.
-    assert(pwm_queued_action(101, 102, true, false) == PwmQueuedAction::wait);
-    assert(pwm_queued_action(101, 102, false, false) == PwmQueuedAction::wait);
-    assert(pwm_queued_action(102, 102, false, false) == PwmQueuedAction::apply);
-    assert(pwm_queued_action(102, 102, true, false) == PwmQueuedAction::discard);
-    assert(pwm_queued_action(103, 102, false, false) == PwmQueuedAction::discard);
-    assert(pwm_queued_action(110, 102, true, false) == PwmQueuedAction::discard);
-    assert(pwm_queued_action(101, 102, true, true) == PwmQueuedAction::apply);
-    assert(pwm_queued_action(102, 102, true, true) == PwmQueuedAction::apply);
-    assert(pwm_queued_action(110, 102, true, true) == PwmQueuedAction::apply);
-    assert(pwm_queued_action(0xffffffffU, 0, true, false) == PwmQueuedAction::wait);
-    assert(pwm_queued_action(0, 0, false, false) == PwmQueuedAction::apply);
-    assert(pwm_queued_action(1, 0, false, false) == PwmQueuedAction::discard);
-    assert(pwm_queued_action(0, 0xffffffffU, false, false) == PwmQueuedAction::discard);
+    using P = PendingPwm;
+    using A = PwmQueuedAction;
+    // The observation timestamp is the rounded-down pair midpoint. Queue
+    // once, preserve both current slots, then load the +7 command at TEP.
+    for (uint32_t start : {53U, 0xfffffffaU, 0xffffffffU}) {
+        const auto plan = current_pwm_schedule(start, -180, 50);
+        assert(plan.latch == start + 7 && plan.horizon_us == 277.25f);
+        assert(current_pwm_schedule(start, -120, 49).horizon_us == 277.5f);
+        assert(plan.matches_direct(start + 6, false, plan.horizon_us - 2));
+        assert(plan.matches_direct(start + 5, true, plan.horizon_us + 2));
+        assert(!plan.matches_direct(start + 6, true, plan.horizon_us));
+        assert(!plan.matches_direct(start + 5, false, plan.horizon_us));
+        assert(!plan.matches_direct(start + 6, false, plan.horizon_us + 2.1f));
+        assert(!plan.matches_direct(start + 6, false, plan.horizon_us - 50));
+        assert(current_pwm_schedule(start, -160, 52).horizon_us == 276.f);
+        for (uint32_t i = 0; i <= 9; ++i) {
+            assert(plan.can_queue(start+i, P::none) == (i >= 3 && i <= 5));
+            assert(!plan.can_queue(start+i, P::force_low));
+        }
+        for (uint32_t i = 4; i <= 6; ++i)
+            assert(pwm_queued_action(start+i, plan.latch, i == 6, P::scheduled) == A::wait);
+        assert(pwm_queued_action(start+7, plan.latch, false, P::scheduled) == A::apply);
+        assert(pwm_queued_action(start+7, plan.latch, true, P::scheduled) == A::discard);
+        assert(pwm_queued_action(start+8, plan.latch, false, P::scheduled) == A::discard);
+        assert(pwm_queued_action(start+6, plan.latch, true, P::force_low) == A::apply);
+    }
+    assert(pwm_queued_action(101, 102, true, P::scheduled) == A::wait);
+    assert(pwm_queued_action(101, 102, false, P::scheduled) == A::wait);
+    assert(pwm_queued_action(102, 102, false, P::scheduled) == A::apply);
+    assert(pwm_queued_action(102, 102, true, P::scheduled) == A::discard);
+    assert(pwm_queued_action(103, 102, false, P::scheduled) == A::discard);
+    assert(pwm_queued_action(110, 102, true, P::scheduled) == A::discard);
+    assert(pwm_queued_action(101, 102, true, P::force_low) == A::apply);
+    assert(pwm_queued_action(102, 102, true, P::force_low) == A::apply);
+    assert(pwm_queued_action(110, 102, true, P::force_low) == A::apply);
+    assert(pwm_queued_action(101, 102, false, P::none) == A::discard);
+    // Normal rest is distinct from an urgent zero. Do not rewrite a zero
+    // shadow or lose a pending stop. Cancel an obsolete scheduled request.
+    static_assert(pwm_all_low({2000, 2000, 2000}, 2000));
+    static_assert(!pwm_all_low({2000, 1999, 2000}, 2000));
+    static_assert(!pwm_all_low({0, 0, 0}, 2000));
+    for (P p : {P::none, P::scheduled}) {
+        assert(pwm_rest_request(p, true) == P::none);
+        assert(pwm_rest_request(p, false) == P::rest);
+    }
+    for (bool low : {false, true}) {
+        assert(pwm_rest_request(P::rest, low) == P::rest);
+        assert(pwm_rest_request(P::force_low, low) == P::force_low);
+    }
+    // First TEP may let the acquisition pair finish. The following TEP
+    // must apply zero even if the ADC is late. A stop always takes priority.
+    for (bool pair : {false, true}) {
+        auto action = pwm_queued_action(101, 0, pair, P::rest);
+        assert(action == (pair ? A::wait : A::apply));
+        assert(pwm_after_tep(P::rest, action, true) == (pair ? P::force_low : P::none));
+        assert(pwm_after_tep(P::rest, action, false) == P::force_low);
+        assert(pwm_queued_action(102, 0, pair, P::force_low) == A::apply);
+        assert(pwm_queued_action(101, 0, pair, P::force_low) == A::apply);
+        assert(pwm_after_tep(P::force_low, A::apply, false) == P::force_low);
+        assert(pwm_after_tep(P::force_low, A::apply, true) == P::none);
+    }
+    assert(pwm_after_tep(P::scheduled, A::discard, false) == P::none);
+    assert(pwm_after_tep(P::scheduled, A::apply, false) == P::scheduled);
+    assert(pwm_queued_action(0xffffffffU, 0, true, P::scheduled) == A::wait);
+    assert(pwm_queued_action(0, 0, false, P::scheduled) == A::apply);
+    assert(pwm_queued_action(1, 0, false, P::scheduled) == A::discard);
+    assert(pwm_queued_action(0, 0xffffffffU, false, P::scheduled) == A::discard);
+    // Replay a captured two-phase mismatch. A small PI vector rounds to
+    // all low, yet must latch at generation 231880, never at 231879.
+    // Force-low writes from the stop path must still take effect immediately.
+    for (float v : {0.0f, 0.001f, -0.001f, 0.02f}) {
+        const auto duty = svpwm({v, 0}, 0.0f, 11.638f);
+        std::array<uint32_t, 3> quantized{};
+        for (int p = 0; p < 3; ++p)
+            quantized[p] = static_cast<uint32_t>(2000 * (1 - duty[p]) + .5f);
+        assert(pwm_all_low(quantized, 2000) == (v != 0.02f));
+        uint16_t before[3][3] = {{1987, 1990, 2000}, {1987, 1990, 2000}, {}};
+        uint16_t after[3][3] = {{1987, 1990, 2000}, {1987, 1990, 2000}, {}};
+        const auto first = pwm_queued_action(231879, 231880, pwm_pair_protected(true, 1), P::scheduled);
+        assert(first == A::wait);
+        const auto pending = pwm_after_tep(P::scheduled, first, true);
+        assert(pending == P::scheduled);
+        const auto second = pwm_queued_action(231880, 231880, pwm_pair_protected(true, 2), pending);
+        assert(second == A::apply);
+        for (int p = 0; p < 3; ++p) after[2][p] = quantized[p];
+        assert(pwm_adc_pair_coherent(before, after));
+        assert(pwm_after_tep(pending, second, true) == P::none);
+        assert(pwm_queued_action(231879, 231880, true, P::force_low) == A::apply);
+        for (int p = 0; p < 3; ++p) after[1][p] = 2000;
+        assert(!pwm_adc_pair_coherent(before, after));
+    }
     assert(pwm_schedule_still_valid(5, 5, false, false, 1600, 2000, 8000, 160, 5, 100));
     assert(pwm_schedule_still_valid(5, 5, true, true, 160, 400, 8000, 160, 3, 100));
     // Serviced TEZ, newly pending TEZ, elapsed full cycle, wrap and guard.

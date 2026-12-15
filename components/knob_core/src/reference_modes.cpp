@@ -190,14 +190,26 @@ void ReferenceHaptics::reconfigure(float angle, int preset, const ReferenceModeC
     // position only takes effect on explicit reset or on entering this mode.
     click_active_ = false;
     suppress_click_ = true;
+    capture_.reset();
 }
 
 float ReferenceHaptics::step(int preset, float angle, float velocity,
                               float dt, float current_limit) {
     return step(preset, default_reference_config(preset), angle, velocity, dt, current_limit);
 }
+float ReferenceHaptics::release_endstop(const ReferenceModeConfig& p, float angle) {
+    if (!config_valid_ || !p.bounded) return 0;
+    // Positive rotation decreases a reference-mode position.
+    const float turns = capture_.release_turns(angle, center_, position_ == p.min_position, position_ == p.max_position);
+    if (turns > 0) {
+        click_active_ = false;
+        suppress_click_ = true;
+        sub_position_ = (center_ - angle) / p.width;
+    }
+    return turns;
+}
 float ReferenceHaptics::step(int preset, const ReferenceModeConfig& p, float angle, float velocity,
-                              float dt, float current_limit) {
+                              float dt, float current_limit, DetentResponse response) {
     if (!ordinary_preset(preset) || !std::isfinite(angle) ||
         !std::isfinite(velocity) || !std::isfinite(dt) || dt <= 0 || dt > .02f ||
         !std::isfinite(current_limit) || current_limit <= 0) {
@@ -220,7 +232,7 @@ float ReferenceHaptics::step(int preset, const ReferenceModeConfig& p, float ang
             center_ += (1.0f - std::exp(-dt / idle_center_tau)) * (angle - center_);
     }
 
-    float error = angle - center_;
+    float error = angle - center_ - response.angle_lead;
     const int previous_position = position_;
     // The reference processes at most 16 transitions per step. This remains
     // bounded for malformed input, with position saturation for unbounded modes.
@@ -234,15 +246,21 @@ float ReferenceHaptics::step(int preset, const ReferenceModeConfig& p, float ang
         } else break;
     }
     sub_position_ = -error / width;
+    capture_.update(response, position_ != previous_position, dt,
+                    std::abs(error) < std::min(.1f * width, .5f * degrees));
+    error += response.angle_lead;
     const bool endstop = bounded &&
         ((error > 0 && position_ == p.min_position) || (error < 0 && position_ == p.max_position));
     const bool magnetic_gap = !endstop && preset == 10 && !magnetic_position(p, position_);
-    // Original ESP32 force law. Endpoints have no center dead zone and use
-    // this mode's explicit endpoint damping (no hidden shared D term).
-    float requested = p.scale * (endstop
-        ? -p.endstop * error - p.endstop_damping * velocity
-        : detent_current(magnetic_gap ? 0 : error, velocity, width, p.strength, p.damping));
-    if (std::abs(velocity) > idle_speed)
+    if (magnetic_gap || (!endstop && p.strength == 0) || p.scale == 0) response = {};
+    if (endstop && preset == 10) response.center_strength = 0;
+    // Endpoints have no center dead zone. The fast winding path blends
+    // into this mode's endpoint damping and bounds sustained return gain.
+    const float spring = endstop
+        ? endstop_current(error, velocity, width, p.endstop, p.endstop_damping, p.damping, response)
+        : detent_current(magnetic_gap ? 0 : error, velocity, width, p.strength, p.damping, response);
+    float requested = p.scale * capture_.stabilize(spring, response, dt);
+    if (p.friction != 0 && std::abs(velocity) > idle_speed)
         requested += p.friction * std::copysign(std::atan(std::abs(velocity) / .5f) / (pi * .5f), velocity);
 
     const bool click_allowed = p.click_enabled && !endstop && (preset != 10 || !magnetic_gap);
@@ -263,7 +281,7 @@ float ReferenceHaptics::step(int preset, const ReferenceModeConfig& p, float ang
     if (std::abs(velocity) >= 180.0f) high_speed_ = true;
     else if (std::abs(velocity) < 120.0f) high_speed_ = false;
     if (high_speed_) return 0;
-    return limit_haptic_current(requested, velocity,
-                                std::min(current_limit, reference_current_limit), endstop);
+    const float envelope = std::min(reference_current_limit, response.current_limit);
+    return limit_haptic_current(requested, velocity, std::min(current_limit, envelope), endstop);
 }
 } // namespace knob

@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import knobctl
 import frictionless_check
 import reference_modes_check
+import sampling_health_check
 import exercise
 import usb_smoke
 
@@ -104,9 +105,11 @@ class SerialFixture:
             self.state = "active"
         elif op == "disable":
             self.state = "idle"
-        elif op != "status":
+        elif op not in ("status", "observer"):
             raise AssertionError("Unexpected test command: " + op)
         reply = copy.deepcopy(FIXTURE)
+        if op == "observer":
+            reply["current_observer"] = {"mode": request["mode"]}
         mode = self.config["mode"]
         reply.update(id=request["id"], ok=error is None, state=self.state,
                      config=copy.deepcopy(self.config), mode_name=reply["modes"][mode],
@@ -207,6 +210,43 @@ class ClientCompatibilityTests(unittest.TestCase):
         self.assertEqual(peer.config["mode"], 16)
         self.assertEqual(peer.config["reference_modes"], peer.original["reference_modes"])
         self.assertIn("enable", [request["op"] for request, _ in peer.writes])
+
+    def test_observer_only_changes_the_feedback_selection(self):
+        for mode in ["raw", "shadow", "ekf", "ekf_ff"]:
+            self.run_cli("observer", "--feedback", mode)
+            peer = SerialFixture.last
+            self.assertTrue(peer.closed)
+            self.assertEqual([r["op"] for r, _ in peer.writes], ["status", "observer"])
+            self.assertEqual(peer.writes[-1][0]["mode"], mode)
+            self.assertEqual(peer.config, peer.original)
+
+    def test_observer_does_not_interrupt_active_session(self):
+        peer = SerialFixture()
+        peer.state = "active"
+        with patch.object(knobctl.serial, "Serial", return_value=peer), self.assertRaisesRegex(RuntimeError, "Stop"):
+            self.run_cli("observer", "--feedback", "raw")
+        self.assertTrue(peer.closed)
+        self.assertEqual([r["op"] for r, _ in peer.writes], ["status"])
+        self.assertEqual(peer.state, "active")
+
+    def test_sampling_check_runs_reference_and_frictionless_modes_and_restores(self):
+        for mode in (8, 16):
+            output = Path(self.folder.name) / f"health-{mode}.json"
+            argv = ["sampling_health_check", "--port", "OFFLINE", "--mode", str(mode),
+                    "--seconds", ".02", "--pulse-interval", "0", "--output", str(output)]
+            with patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+                sampling_health_check.main()
+            report = json.loads(output.read_text(encoding="utf-8"))
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["baseline"]["config"]["mode"], mode)
+            peer = SerialFixture.last
+            self.assertTrue(peer.closed)
+            self.assertEqual(peer.state, "idle")
+            self.assertEqual(peer.config, peer.original)
+            self.assertFalse({"save", "clear"} & {r["op"] for r, _ in peer.writes})
+            changes = [r["config"] for r, _ in peer.writes if r["op"] == "configure"]
+            self.assertEqual([cfg["mode"] for cfg in changes], [mode, peer.original["mode"]])
+            self.assertTrue(all("reference_modes" not in cfg for cfg in changes))
 
     def test_cli_explicit_single_mode_patch_is_not_stripped(self):
         config = knobctl.common_configuration(FIXTURE["config"])

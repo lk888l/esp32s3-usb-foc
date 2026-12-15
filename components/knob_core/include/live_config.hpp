@@ -8,6 +8,12 @@ struct LiveConfigChange {
     bool electrical = false, mode = false, current = false;
     bool reference_feel = false, frictionless = false, output = false;
 };
+// With live sensing, config.bus_voltage is a display reference. It never
+// enters modulation, even when the measured supply is unavailable.
+inline bool invalidates_calibration(const Config& previous, const Config& next, bool bus_sensing) {
+    return previous.sense_gain != next.sense_gain ||
+        (!bus_sensing && previous.bus_voltage != next.bus_voltage);
+}
 inline bool same_frictionless_config(const FrictionlessConfig& a, const FrictionlessConfig& b) {
     return a.friction == b.friction && a.viscous == b.viscous && a.scale == b.scale &&
         a.hold_kp == b.hold_kp && a.hold_ki == b.hold_ki;

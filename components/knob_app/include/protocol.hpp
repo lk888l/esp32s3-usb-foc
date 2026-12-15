@@ -1,5 +1,6 @@
 #pragma once
 #include "control.hpp"
+#include "current_observer.hpp"
 #include "frictionless.hpp"
 #include "reference_modes.hpp"
 #include "bus_voltage.hpp"
@@ -12,8 +13,8 @@
 #include "diagnostics.hpp"
 #endif
 namespace knob {
-enum class Op { status, configure, calibrate, enable, disable, clear, zero, pulse, save,
-    wheel_enable, wheel_disable,
+enum class Op { status, configure, observer, calibrate, enable, disable, clear, zero, pulse, save,
+    wheel_enable, wheel_disable, wheel_configure,
     restart_sampling // Internal console request after NVS writes; never decoded from JSON.
 #if CONFIG_KNOB_DIAGNOSTICS
     , diagnose, diagnostic_read, diagnostic_hold, diagnostic_restore_calibration, test_begin, test_end
@@ -29,6 +30,8 @@ struct Request {
     uint16_t reference_update_mask = 0;
     bool reference_defaults = false;
     CalibrationPlan calibration_plan{};
+    ObserverMode observer_mode = ObserverMode::raw;
+    float wheel_gain = 1;
 #if CONFIG_KNOB_DIAGNOSTICS
     DiagnosticPlan diagnostic{};
     Calibration diagnostic_calibration{};
@@ -38,6 +41,8 @@ struct Request {
 };
 // The most recent attempt is separate from the last accepted calibration.
 // Failed/cancelled attempts cannot overwrite the accepted result or its quality.
+static_assert(CalibrationSequence::verification_points == calibration_verification_points);
+static_assert(CalibrationSequence::maximum_verification_error == calibration_verification_maximum);
 struct CalibrationReport {
     const char* stage = "not_run";
     const char* error = "none";
@@ -45,9 +50,24 @@ struct CalibrationReport {
     unsigned attempts = 0, point = 0;
     float elapsed_s = 0;
     float zero_forward = 0, zero_reverse = 0;
+    float observed_angle = 0, observed_command = 0;
+    float mechanical_range = 0;
+    std::array<float, CalibrationSequence::verification_points> verification_errors{};
+    unsigned verification_samples = 0;
     float observed_d = 0, observed_q = 0, tracking_error = 0, saturation_fraction = 0;
     CalibrationQuality quality{};
     std::array<std::array<float, 3>, 3> phase_response{};
+    std::array<std::array<float, 3>, 3> reverse_phase_response{};
+};
+struct ObserverStatus {
+    ObserverMode mode = ObserverMode::raw;
+    bool available = false, used = false;
+    std::array<uint8_t, 2> phases{};
+    CurrentEstimate estimate{};
+    uint32_t updates = 0, applied = 0, gaps = 0, mismatches = 0, invalid = 0, single_phase = 0;
+    uint32_t downweighted = 0, fallback_limited = 0, recovery_limited = 0;
+    uint32_t calls = 0, cycles = 0, max_cycles = 0;
+    uint64_t total_cycles = 0;
 };
 struct Snapshot {
     Config config{};
@@ -60,15 +80,19 @@ struct Snapshot {
     CalibrationReport calibration_report{};
     std::array<float, 3> offset_noise_a{}, offset_sem_a{}, offset_drift_a{};
     State state = State::idle;
+    State fault_from = State::idle;
     const char* fault = "none";
     const char* hardware_detail = "none";
     int hardware_error = 0;
     int encoder_error = 0, fault_magnet = 0;
     uint32_t encoder_failures = 0, encoder_retries = 0;
     float angle = 0, velocity = 0, velocity_fast = 0, id = 0, iq = 0, target = 0, sub_position = 0;
-    float target_d = 0;
+    float target_d = 0, detent_speed = 0, reversal_speed = 0;
+    float detent_strength_limit = max_haptic_strength;
+    ObserverStatus observer{};
     std::array<float, 3> currents{}, volts{}, offsets{}, duty{};
     int position = 0, magnet = 0;
+    float endstop_released_turns = 0;
     bool current_valid = false;
     bool adc_sample_valid = false, sampling_restart_required = false;
     uint8_t adc_reject_reasons = 0;
@@ -129,6 +153,7 @@ struct Snapshot {
     bool fault_current_valid = false;
     float fault_current_trip_limit = 0;
     float fault_angle = 0, fault_velocity = 0, fault_velocity_fast = 0;
+    float fault_detent_speed = 0, fault_reversal_speed = 0, fault_target = 0;
     int sample_start_tick = 0, sample_end_tick = 0;
 #if CONFIG_KNOB_DIAGNOSTICS
     DiagnosticSummary diagnostic{};

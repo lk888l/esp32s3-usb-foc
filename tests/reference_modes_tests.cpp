@@ -13,6 +13,120 @@ void check(bool condition, const char* message) {
 void near(float value, float expected, const char* message, float tolerance = 1e-5f) {
     check(std::abs(value - expected) <= tolerance, message);
 }
+void fast_winding_response() {
+    knob::ReferenceHaptics h;
+    const auto fast = knob::winding_detent_response(20, .8f, 30, 30, 30);
+    auto c = knob::default_reference_config(8);
+    c.position = 4;
+    h.reset(0, 8, c);
+    near(h.step(8, c, 4 * degree, 30, .0002f, .8f, fast), -.22f, "interior fast braking cap");
+    near(h.step(8, c, 4 * degree, 30, .0002f, .8f), -.8f, "original response retained");
+    h.step(8, c, 6 * degree, 30, .0002f, .8f, fast);
+    check(h.position() == 3, "reference count tracks a fast crossing");
+    c.position = c.min_position;
+    h.reset(0, 8, c);
+    near(h.step(8, c, 4 * degree, 30, .0002f, .8f, fast), -.22f, "fast endpoint impact is limited too");
+    c = knob::default_reference_config(10);
+    c.position = 5;
+    h.reset(0, 10, c);
+    near(h.step(10, c, degree, 30, .0002f, .8f, fast), -30 * c.damping, "magnetic gap stays a gap");
+    c = knob::default_reference_config(1);
+    h.reset(0, 1, c);
+    near(h.step(1, c, degree, 30, .0002f, .8f, fast), 0, "smooth preset remains free");
+}
+void overtravel_and_recovery() {
+    constexpr float dt = .0002f;
+    for (float sign : {-1.f, 1.f}) {
+        auto c = knob::default_reference_config(8);
+        const bool positive = sign > 0;
+        c.position = positive ? c.max_position : c.min_position;
+        knob::ReferenceHaptics h;
+        h.reset(0, 8, c);
+        const float far = sign * (31 * c.width + 2);
+        const auto impact = knob::winding_detent_response(c.strength, .5f, 30, 30 * sign, 30 * sign);
+        for (int i = 0; i < 3; ++i) {
+            const float iq = h.step(8, c, far, 30 * sign, dt, .8f, impact);
+            check(sign * iq < 0 && std::abs(iq) <= .22001f, "impact envelope through overtravel");
+        }
+        check(h.position() == (positive ? c.min_position : c.max_position), "saturate at final detent");
+        auto returning = knob::winding_detent_response(c.strength, .5f, 8, -6 * sign, -6 * sign);
+        if (positive) returning.negative_speed = 8;
+        else returning.positive_speed = 8;
+        auto command = [&](float speed) { return sign * h.step(8, c, far, -speed * sign, dt, .8f, returning); };
+        check(command(4) < 0 && command(7) > 0, "brake on return even many detents beyond endpoint");
+        check(std::abs(command(2) - command(1)) <= .02001f, "no high incremental gain on reversal");
+        check(std::abs(command(0)) <= .106f, "do not rearm spring at a momentary stop");
+        const auto still = knob::winding_detent_response(c.strength, .5f, 0, 0, 0);
+        near(sign * h.step(8, c, far, 0, dt, .8f, still), -.5f, "restore static endpoint authority");
+        near(sign * h.step(8, c, far, 0, dt, .05f, still), -.05f, "respect lower configured current");
+    }
+}
+void resume_after_full_turns() {
+    for (int preset : {4, 7, 8}) for (int sign : {-1, 1}) {
+        auto c = knob::default_reference_config(preset);
+        c.position = sign > 0 ? c.min_position : c.max_position;
+        check(c.bounded, "bounded preset required");
+        knob::ReferenceHaptics h;
+        h.reset(.2f, preset, c);
+        const float far = .2f + sign * (11 * knob::tau + .045f);
+        h.step(preset, c, far, 50, .0002f, .8f);
+        near(h.release_endstop(c, .2f + sign * 6.f), 0, "retain less than one turn");
+        near(h.release_endstop(c, .2f - sign * 7.f), 0, "inward motion does not move limit");
+        near(h.release_endstop(c, far), 11, "discard fully muted external rotations");
+        near(h.sub_position() * c.width, -sign * .045f, "retain physical endpoint angle", .00002f);
+        near(h.release_endstop(c, far), 0, "no second release");
+        const float force = h.step(preset, c, far, 0, .0002f, .8f);
+        check(sign * force <= 0 && h.position() == c.position, "return without a synthetic crossing");
+        h.step(preset, c, far - sign * (.045f + c.width), 0, .0002f, .8f);
+        check(h.position() == c.position + sign, "one real inward detent after release");
+        c.bounded = false;
+        h.reset(0, preset, c);
+        near(h.release_endstop(c, far), 0, "never move free lattice");
+    }
+}
+void confirmed_crossing_and_capture() {
+    constexpr float dt = .0002f;
+    for (int preset : {4, 8}) {
+        for (int sign : {-1, 1}) {
+            auto config = knob::default_reference_config(preset);
+            config.position = sign > 0 ? 1 : 0;
+            const float w = config.width;
+            knob::ReferenceHaptics h;
+            h.reset(0, preset, config);
+            auto limits = knob::winding_detent_response(config.strength, .5f, 1, sign, sign);
+            limits.angle_lead = sign * .02f * w;
+            // Predicting a crossing is allowed for torque only. Even a
+            // sequence of repeated ADC ticks must not advance the count.
+            for (int tick = 0; tick < 25; ++tick) {
+                const float requested = h.step(preset, config, sign * .56f * w, sign, dt, .8f, limits);
+                check(sign * requested <= 0 && std::abs(requested) <= .50001f, "resist before snap");
+                check(h.position() == config.position, "lead must not count a crossing");
+                near(h.sub_position(), -sign * .54f, "fraction uses measured position");
+            }
+            limits.angle_lead = 0;
+            const auto first = h.step(preset, config, sign * .56f * w, sign, dt, .8f, limits);
+            check(h.position() == config.position - sign, "measured crossing switches once");
+            near(first, -sign * limits.damping_floor, "damping without an initial attraction step");
+            float previous = first * sign;
+            for (int i = 0; i < 15; ++i) {
+                const auto next = sign * h.step(preset, config, sign * .56f * w, sign, dt, .8f, limits);
+                check(next >= previous - 1e-6f && next <= previous + .09f, "bounded smooth capture");
+                previous = next;
+            }
+            check(previous > .3f, "retain holding force");
+            h.step(preset, config, sign * .48f * w, -sign, dt, .8f, limits);
+            check(h.position() == config.position - sign, "snap hysteresis prevents a second click");
+            h.step(preset, config, sign * .44f * w, -sign, dt, .8f, limits);
+            check(h.position() == config.position, "real return crossing accepted");
+            // A terminal detent passes through a single continuous
+            // damping law either side of its center.
+            h.reset(0, preset, config);
+            const auto inside = h.step(preset, config, sign * 1e-7f, sign, dt, .8f, limits);
+            const auto outside = h.step(preset, config, -sign * 1e-7f, sign, dt, .8f, limits);
+            near(inside, outside, "no damping step at endpoint");
+        }
+    }
+}
 void parameter_validation() {
     using knob::default_reference_config;
     using knob::validate_reference_config;
@@ -186,5 +300,5 @@ void geometry_and_migration() {
     }
 }
 }
-int main(){parameter_validation();parity_and_independence();optional_clicks();geometry_and_migration();
+int main(){parameter_validation();parity_and_independence();optional_clicks();geometry_and_migration();fast_winding_response();overtravel_and_recovery();resume_after_full_turns();confirmed_crossing_and_capture();
     std::puts("Shared-detent parity, independent gains, optional pulses, geometry and v1 migration passed.");}

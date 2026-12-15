@@ -49,6 +49,59 @@ static void test_correct_mapping() {
     }
 }
 
+static void test_scan_coordinates() {
+    // Independent geometry, not generated from the function being tested.
+    // The scanner must subtract the first command both from relative travel
+    // and from the encoder anchor when returning an absolute zero.
+    static_assert(CalibrationFit::point_count == 29);
+    for (int direction : {-1, 1}) {
+        CalibrationFit fit;
+        constexpr float zero = 1.803f;
+        for (unsigned i = 0; i < 29; ++i) {
+            const float command = (i + .25f) * pi / 2;
+            assert(near(CalibrationFit::command_angle(i), command, .00001f));
+            for (unsigned j = 0; j < 6; ++j) {
+                const float verification = (5 * j + .5f) * pi / 2;
+                assert(angular_error(command, verification) >= pi / 8 - .00001f);
+            }
+            const float angle = (command + zero) / (direction * 7) - 2 * tau;
+            assert(fit.add(false, i, angle));
+            assert(fit.add(true, i, angle));
+        }
+        const auto result = fit.evaluate();
+        assert(result.valid() && result.calibration.direction == direction);
+        assert(near(result.coverage, tau) && near(result.pole_pairs, 7));
+        assert(angular_error(result.calibration.electrical_zero, zero) < .0001f);
+    }
+}
+
+static void test_incremental_fit() {
+    for (int direction : {-1, 1}) {
+        for (float slip : {0.0f, tau}) {
+            auto fit = make_scan(direction, 7, 1.801f, [=](unsigned pass, unsigned i) {
+                return .07f * std::cos(i * tau / 28) + (pass ? -.03f : .03f) + (i == 13 ? slip : 0);
+            });
+            const auto reference = fit.evaluate();
+            assert(reference.valid() == (slip == 0));
+            for (unsigned j = 0; j < CalibrationFit::preparation_steps + 2; ++j) {
+                assert(fit.prepare_next_step() == (j + 1 >= CalibrationFit::preparation_steps));
+                const auto result = fit.evaluate();
+                assert(result.valid() == reference.valid());
+                assert(result.calibration.electrical_zero == reference.calibration.electrical_zero);
+                assert(result.forward_zero == reference.forward_zero && result.reverse_zero == reference.reverse_zero);
+                assert(result.direction_difference == reference.direction_difference);
+                assert(result.concentration == reference.concentration);
+                assert(result.residual_rms == reference.residual_rms && result.residual_max == reference.residual_max);
+                if (slip) expect_error(result, "calibration_residual");
+            }
+            assert(!fit.add(false, 0, 0));
+            expect_error(fit.evaluate(), "calibration_point_duplicate");
+            fit.reset();
+            expect_error(fit.evaluate(), "calibration_incomplete");
+        }
+    }
+}
+
 static void test_bidirectional_average_and_small_encoder_error() {
     const auto scan = make_scan(-1, 7, tau - .003f, [](unsigned pass, unsigned index) {
         // Repeatable full-turn encoder distortion plus opposite friction bias.
@@ -149,12 +202,55 @@ static void test_heldout_points() {
     assert(std::isnan(CalibrationFit::verify_point(calibrated, std::numeric_limits<float>::quiet_NaN(), 0)));
 }
 
+static void test_rewired_heldout_points() {
+    struct HeldoutCase { int point; float error; };
+    constexpr HeldoutCase cases[] = {{-1, 0}, {2, .20351648f}, {3, .21641397f}};
+    constexpr float tolerance = .0002f;
+    for (int direction : {-1, 1}) for (float zero : {1.8401218f, 1.8459103f}) {
+        for (float turns : {-5.0f, 0.0f, 9.0f}) {
+            const auto scan = exact_scan(direction, 7, zero, turns);
+            const auto fitted = scan.evaluate();
+            assert(fitted.valid());
+            assert(fitted.calibration.direction == direction && fitted.calibration.pole_pairs == 7);
+            assert(angular_error(fitted.calibration.electrical_zero, zero) < tolerance);
+            assert(fitted.residual_rms < tolerance && fitted.residual_max < tolerance);
+            for (const auto& test : cases) {
+                unsigned rejected = 0;
+                for (unsigned point = 0; point < 6; ++point) {
+                    const float command = (.5f + 5.0f * point) * (tau / 4);
+                    const float error = static_cast<int>(point) == test.point ? test.error : 0;
+                    // Generate held-out angles from the independent model zero,
+                    // not the fitted zero, preserving the scan's mechanical turns.
+                    const float mechanical = (command + zero + error) / (direction * 7) + turns * tau;
+                    const float residual = CalibrationFit::verify_point(fitted.calibration, command, mechanical);
+                    assert(std::isfinite(residual) && near(residual, error, tolerance));
+                    if (std::abs(residual) > .20f) {
+                        ++rejected;
+                        assert(static_cast<int>(point) == test.point);
+                    } else assert(error == 0);
+                }
+                assert(rejected == (test.point < 0 ? 0U : 1U));
+            }
+            assert(scan.forward_count() == 29 && scan.reverse_count() == 29);
+            const auto after = scan.evaluate();
+            assert(after.valid() && after.calibration.direction == fitted.calibration.direction);
+            assert(after.calibration.electrical_zero == fitted.calibration.electrical_zero);
+            assert(after.pole_pairs == fitted.pole_pairs);
+            assert(after.forward_zero == fitted.forward_zero && after.reverse_zero == fitted.reverse_zero);
+            assert(after.residual_rms == fitted.residual_rms && after.residual_max == fitted.residual_max);
+        }
+    }
+}
+
 int main() {
     test_correct_mapping();
+    test_scan_coordinates();
+    test_incremental_fit();
     test_bidirectional_average_and_small_encoder_error();
     test_wrong_motor_and_missing_motion();
     test_collection_contract();
     test_quality_rejections();
     test_heldout_points();
+    test_rewired_heldout_points();
     std::cout << "Bidirectional calibration fit tests passed\n";
 }

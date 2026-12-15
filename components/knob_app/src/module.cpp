@@ -12,6 +12,7 @@
 #include "current_offsets.hpp"
 #include "usb_device.hpp"
 #include "driver/uart.h"
+#include "esp_cpu.h"
 #include "freertos/queue.h"
 #include "nvs_flash.h"
 #include <algorithm>
@@ -111,22 +112,79 @@ private:
     std::atomic<bool> reinitialize_{false};
     void main() override {
         monitor_.initialize();
+        BusVoltageMedian median;
+        const TickType_t period = std::max<TickType_t>(1, pdMS_TO_TICKS(BusVoltageMonitor::sample_period_us / 1000));
         TickType_t wake = xTaskGetTickCount();
         while (!should_exit()) {
-            if (reinitialize_.exchange(false)) monitor_.initialize();
-            const auto next = monitor_.read();
+            if (reinitialize_.exchange(false)) {
+                median = {};
+                monitor_.initialize();
+            }
+            const auto next = median.push(monitor_.read());
             portENTER_CRITICAL(&mux_);
             if (!reinitialize_.load()) sample_ = next;
             portEXIT_CRITICAL(&mux_);
-            vTaskDelayUntil(&wake, pdMS_TO_TICKS(BusVoltageMonitor::sample_period_us / 1000));
+            vTaskDelayUntil(&wake, period);
         }
         monitor_.shutdown();
+    }
+};
+#if CONFIG_KNOB_DIAGNOSTICS
+// The diagnostic sequencer polls every 10 ms. Do not copy a full USB
+// snapshot and four trace records under the FreeRTOS queue lock.
+struct TestReply {
+    int request_id;
+    const char* error;
+    Config config;
+    State state;
+    bool cancelled;
+    int stage;
+};
+#endif
+// One producer (motor) and one consumer (console). Only a pointer is
+// copied with interrupts masked. The console owns at most one slot while
+// it reads, so the producer never waits for USB or reuses a live snapshot.
+class ConsoleReplies {
+    Reply slots_[2]{};
+    QueueHandle_t free_ = nullptr;
+    QueueHandle_t ready_ = nullptr;
+public:
+    bool initialize() {
+        free_ = xQueueCreate(2, sizeof(Reply*));
+        ready_ = xQueueCreate(1, sizeof(Reply*));
+        if (!free_ || !ready_) return false;
+        for (auto& slot : slots_) {
+            auto* buffer = &slot;
+            if (xQueueSend(free_, &buffer, 0) != pdTRUE) return false;
+        }
+        return true;
+    }
+    void shutdown() {
+        if (ready_) { vQueueDelete(ready_); ready_ = nullptr; }
+        if (free_) { vQueueDelete(free_); free_ = nullptr; }
+    }
+    IRAM_ATTR Reply* acquire() {
+        Reply* slot = nullptr;
+        // Preserve overwrite semantics after a timeout. A queued reply
+        // is safe to reclaim only if the console hasn't dequeued it.
+        if (xQueueReceive(ready_, &slot, 0) != pdTRUE) xQueueReceive(free_, &slot, 0);
+        return slot;
+    }
+    IRAM_ATTR void publish(Reply* slot) { xQueueOverwrite(ready_, &slot); }
+    bool receive(int id, Reply& result, TickType_t wait) {
+        Reply* slot = nullptr;
+        if (xQueueReceive(ready_, &slot, wait) != pdTRUE) return false;
+        const bool match = slot->request_id == id;
+        if (match) result = *slot;
+        xQueueSend(free_, &slot, 0);
+        return match;
     }
 };
 class Motor final : public AppTask {
 public:
     Motor() : AppTask("knob_control", 9216, 20, 1) {}
-    QueueHandle_t requests = nullptr, replies = nullptr;
+    QueueHandle_t requests = nullptr;
+    ConsoleReplies replies;
 #if CONFIG_KNOB_DIAGNOSTICS
     QueueHandle_t test_plans = nullptr, test_requests = nullptr, test_replies = nullptr;
 #endif
@@ -142,6 +200,10 @@ private:
     HapticSpeedLimiter haptic_speed_;
     HapticTransition haptic_transition_;
     CurrentLoop current_loop_;
+    CurrentObserver current_observer_;
+    CurrentFeedback current_feedback_;
+    WindingFeedforward winding_;
+    bool stack_check_pending_ = true;
     QuietOutput quiet_output_;
     CurrentLimiter current_limiter_;
     CurrentTripFilter current_trip_filter_;
@@ -169,6 +231,28 @@ private:
     int capture_next_ = 0;
 #endif
     bool energized() const { return state.state != State::idle && state.state != State::fault; }
+    IRAM_ATTR void reset_observer(ObserverMode mode) {
+        current_feedback_.reset();
+        winding_.reset();
+        current_observer_.reset();
+        state.observer = {};
+        state.observer.available = pwm_sampling_window_constrained && Board::control_hz == 5000 &&
+            Board::half_period == CurrentObserver::half_period && BusVoltageMonitor::enabled &&
+            encoder_config::kind == EncoderKind::mt6701 && state.config.sense_gain == .15f;
+        state.observer.mode = state.observer.available ? mode : ObserverMode::raw;
+    }
+    IRAM_ATTR DetentResponse detent_response(float strength, float width) const {
+        if (state.observer.mode != ObserverMode::ekf_ff) return {};
+        auto response = WindingFeedforward::response(strength, width, state.config.current_limit,
+            state.effective_voltage_limit, angle_.detent_speed(),
+            angle_.haptic_velocity(), angle_.damping_velocity(), angle_.reversal_speed());
+        response.angle_lead = output_angle_ - angle_.angle();
+        response.positive_speed = angle_.positive_speed();
+        response.negative_speed = angle_.negative_speed();
+        if (state.observer.estimate.result == ObserverResult::tracked)
+            response.ripple_damping += state.calibration.direction * winding_.reversal_damping();
+        return response;
+    }
     const ReferenceModeConfig& reference_config(Mode mode) const {
         const int preset = static_cast<int>(mode) - reference_mode_first;
         return preset >= 0 && preset < reference_config_count ? state.reference_modes[preset] : default_reference_config(0);
@@ -180,8 +264,10 @@ private:
     IRAM_ATTR void update_haptic_position() {
         if (reference_mode(state.config.mode) && state.config.mode != Mode::frictionless) {
             state.position = reference_haptic_.position(); state.sub_position = reference_haptic_.sub_position();
+            state.detent_strength_limit = reference_haptic_.detent_strength_limit();
         } else {
             state.position = haptic_.position(); state.sub_position = haptic_.sub_position(state.config, angle_.angle());
+            state.detent_strength_limit = haptic_.detent_strength_limit();
         }
     }
     IRAM_ATTR void capture_fault_sample(const RawSample& raw, int interval_us, int64_t now) {
@@ -209,17 +295,20 @@ private:
         state.fault_currents[3 - raw.phase[0] - raw.phase[1]] = -sum;
         state.fault_current_valid = true;
         state.fault_current_trip_limit = state.current_trip_limit;
-        state.fault_angle = state.angle;
-        state.fault_velocity = state.velocity;
-        state.fault_velocity_fast = state.velocity_fast;
+    }
+    void mark_calibration_incomplete(const char* fault) {
+        state.calibration_report.passed = false;
+        state.calibration_report.cancelled = fault == nullptr;
+        state.calibration_report.stage = fault ? "failed" : "cancelled";
+        state.calibration_report.error = fault ? fault : "calibration_cancelled";
     }
     IRAM_ATTR void halt(const char* fault = nullptr) {
+        // Remove drive before collecting the terminal report or resetting PI.
+        board_.enable(false); board_.write_duty({0, 0, 0});
         if (calibrating_) {
+            if (state.state != State::offsets) update_calibration_report(Board::esp_time());
             calibration_sequence_.abort();
-            state.calibration_report.passed = false;
-            state.calibration_report.cancelled = fault == nullptr;
-            state.calibration_report.stage = fault ? "failed" : "cancelled";
-            state.calibration_report.error = fault ? fault : "calibration_cancelled";
+            mark_calibration_incomplete(fault);
             calibrating_ = false;
         }
 #if CONFIG_KNOB_DIAGNOSTICS
@@ -229,9 +318,12 @@ private:
         }
         if (state.diagnostic.stage == 6) state.diagnostic.stage = 7;
 #endif
-        board_.enable(false); board_.write_duty({0, 0, 0});
         state.state = fault ? State::fault : State::idle; state.fault = fault ? fault : "none";
         state.target = state.target_d = 0; state.duty = {}; state.current_valid = false;
+        winding_.reset();
+        current_observer_.reset();
+        current_feedback_.reset();
+        state.observer.estimate = {}; state.observer.used = false;
         state.voltage_d = 0; state.voltage_q = 0;
         state.pwm_apply_delay_us = 0;
         quiet_output_.reset(); state.quiet_output = false;
@@ -249,9 +341,20 @@ private:
     }
     IRAM_ATTR void fail(const char* fault) {
         if (state.state == State::fault) return; // Preserve the first cause until clear.
+        state.fault_from = state.state;
+        // Freeze the last trusted encoder sample before the rotor coasts.
+        state.fault_angle = state.angle;
+        state.fault_velocity = state.velocity;
+        state.fault_velocity_fast = state.velocity_fast;
+        state.fault_detent_speed = angle_.detent_speed();
+        state.fault_reversal_speed = angle_.reversal_speed();
+        state.fault_target = state.target;
         halt(fault);
     }
     IRAM_ATTR void zero_for_feedback_recovery() {
+        current_feedback_.reset();
+        winding_.reset();
+        current_observer_.reset();
         reset_frictionless();
         if (calibrating_ && state.state != State::offsets)
             calibration_sequence_.invalidate(Board::esp_time(), true);
@@ -272,6 +375,13 @@ private:
         if (diagnostic.axis == DiagnosticAxis::q) {
             if (std::abs(angle_.velocity()) > 75) { fail("diagnostic_speed_guard"); return; }
             const auto elapsed = now - test_started_;
+            if (elapsed >= 0 && elapsed < test_plan_.drive_us &&
+                diagnostic_travel_reached(test_plan_, angle_.angle() - test_origin_)) {
+                test_plan_.drive_us = static_cast<int>(elapsed);
+#if CONFIG_KNOB_CURRENT_TRACE
+                diagnostic.travel_handoff_us = test_plan_.drive_us;
+#endif
+            }
             if (elapsed >= int64_t(test_plan_.drive_us) + test_plan_.observe_us) {
                 diagnostic.stage = 4; halt(); return;
             }
@@ -330,7 +440,7 @@ private:
         last_sequence_ = metrics_cycles_ = 0;
         sampling_recovery_.reset();
         angle_.reset(); sample_angle_ = output_angle_ = 0;
-        state.angle = state.velocity = state.velocity_fast = 0;
+        state.angle = state.velocity = state.velocity_fast = state.detent_speed = state.reversal_speed = 0;
         state.id = state.iq = 0; state.currents = {}; state.volts = {};
         state.adc_sample_valid = false; state.sampling_restart_required = true;
         state.adc_completed_mask = state.adc_window_after_mask = state.adc_slot_mask = 0;
@@ -385,6 +495,7 @@ private:
         switch (r.op) {
         case Op::wheel_enable:
         case Op::wheel_disable:
+        case Op::wheel_configure:
             // USB-only operations are committed by Console after this reply.
             return nullptr;
 #if CONFIG_KNOB_DIAGNOSTICS
@@ -428,6 +539,13 @@ private:
             state.diagnostic.busy = false; return nullptr;
 #endif
         case Op::status: return nullptr;
+        case Op::observer:
+            if (state.state != State::idle) return "idle_required";
+            if (!state.observer.available && r.observer_mode != ObserverMode::raw) return "observer_unavailable";
+            if (r.observer_mode == ObserverMode::ekf_ff && CONFIG_KNOB_PHASE_RESISTANCE_MILLIOHM != 0)
+                return "feedforward_already_configured";
+            reset_observer(r.observer_mode);
+            return nullptr;
         case Op::disable:
             halt(state.state == State::fault ? state.fault : nullptr); return nullptr;
         case Op::save: return energized() ? "disable_before_save" : nullptr;
@@ -441,9 +559,11 @@ private:
             board_.reset_trip(); sampling_recovery_.reset(); angle_.reset(); last_encoder_ = 0;
             encoder_.acknowledge_errors();
             state.encoder_error = 0; state.fault_magnet = 0;
+            state.fault_from = State::idle;
             state.fault_currents = {}; state.fault_current_valid = false;
             state.fault_current_trip_limit = 0;
             state.fault_angle = 0; state.fault_velocity = 0; state.fault_velocity_fast = 0;
+            state.fault_detent_speed = state.fault_reversal_speed = state.fault_target = 0;
             state.fault_sample_interval_us = 0; state.fault_sample_age_us = 0;
             state.fault_sample_start_tick = 0; state.fault_sample_end_tick = 0;
             state.fault_sample_us = 0; state.fault_sample_valid = false;
@@ -461,7 +581,7 @@ private:
                     change)) return e;
             // Retain overload/peak exposure across live tuning. Configuration
             // changes cannot stand in for valid below-threshold recovery.
-            if (c.sense_gain != state.config.sense_gain || c.bus_voltage != state.config.bus_voltage) {
+            if (invalidates_calibration(state.config, c, BusVoltageMonitor::enabled)) {
                 state.calibration.valid = false; state.calibration_quality = {};
             }
             haptic_.reconfigure(state.config, c, angle_.angle());
@@ -478,6 +598,7 @@ private:
             if (change.frictionless) state.frictionless_config = r.frictionless_config;
             if (state.state == State::active && change.output) haptic_transition_.begin();
             if (change.output) { quiet_output_.reset(); pulse_start_ = 0; }
+            if (change.output || change.current) { winding_.reset(); current_feedback_.reset(); }
             state.config = c;
             update_bus_voltage(now);
             current_limiter_.configure(c.current_limit);
@@ -494,7 +615,10 @@ private:
                 if (state.state == State::active) board_.set_trip(state.offsets, c.sense_gain, trip);
             }
             update_haptic_position();
-            if (change.electrical) { current_loop_.reset(); control_clock_.reset(); }
+            if (change.electrical) {
+                current_loop_.reset(); control_clock_.reset();
+                reset_observer(state.observer.mode);
+            }
             return nullptr;
         }
         case Op::zero:
@@ -517,12 +641,14 @@ private:
                 if (const char* error = validate_calibration_plan(r.calibration_plan)) return error;
             if (r.op == Op::calibrate && r.calibration_plan.max_current > state.config.current_limit)
                 return "calibration_exceeds_current_limit";
-            const auto startup_sample = board_.sample();
+            RawSample startup_sample;
+            board_.sample(startup_sample);
             if (startup_sample.timestamp_us <= samples_after_ ||
                 !SamplingRecovery::can_start_offsets(!board_.sampling_restart_required(),
                     startup_sample.timestamp_us, Board::esp_time())) return "adc_window_invalid";
             if (!last_encoder_ || now - last_encoder_ > 2000) return "encoder_not_ready";
             state.control_max_us = 0; state.encoder_age_max_us = 0;
+            reset_observer(state.observer.mode);
 #if CONFIG_KNOB_DIAGNOSTICS
             if (!state.diagnostic.busy) { state.diagnostic = {}; capture_next_ = 0; }
 #endif
@@ -547,9 +673,97 @@ private:
         }
         return "unknown_op";
     }
+    // Called only for replies, with the very same frame that produced the
+    // published feedback. Expanding all ADC timing arrays on each 5 kHz
+    // tick consumes time needed to meet the next PWM latch.
+    IRAM_ATTR void copy_adc_timing(const RawSample& raw) {
+        state.sample_start_tick = raw.start_tick; state.sample_end_tick = raw.end_tick;
+        std::copy_n(raw.adc_slot_words, 3, state.adc_slot_words.begin());
+        std::copy_n(raw.adc_trigger_ticks, 3, state.adc_trigger_ticks.begin());
+        std::copy_n(raw.adc_callback_ticks, 3, state.adc_callback_ticks.begin());
+        std::copy_n(raw.adc_trigger_sar, 3, state.adc_trigger_sar.begin());
+        std::copy_n(raw.adc_callback_sar, 3, state.adc_callback_sar.begin());
+        std::copy_n(raw.adc_callback_elapsed_us, 3, state.adc_callback_elapsed_us.begin());
+        std::copy_n(raw.adc_trigger_elapsed_us, 3, state.adc_trigger_elapsed_us.begin());
+        for (int slot = 0; slot < 3; ++slot) {
+            std::copy_n(raw.adc_pwm_compare_before[slot], 3, state.adc_pwm_compare_before[slot].begin());
+            std::copy_n(raw.adc_pwm_compare_after[slot], 3, state.adc_pwm_compare_after[slot].begin());
+        }
+        state.phase_skew_us = raw.phase_skew_us;
+        state.adc_completed_mask = raw.adc_completed_mask;
+        state.adc_done_mask = raw.adc_done_mask;
+        state.adc_done_raw_mask = raw.adc_done_raw_mask;
+        state.adc_done_down_mask = raw.adc_done_down_mask;
+        std::copy_n(raw.adc_done_ticks, 3, state.adc_done_ticks.begin());
+        std::copy_n(raw.adc_done_words, 3, state.adc_done_words.begin());
+        std::copy_n(raw.adc_armed_words, 3, state.adc_armed_words.begin());
+        std::copy_n(raw.current_words, 2, state.adc_current_words.begin());
+        std::copy_n(raw.adc_done_elapsed_us, 3, state.adc_done_elapsed_us.begin());
+        state.adc_window_after_mask = raw.adc_window_after_mask;
+        state.adc_slot_mask = raw.adc_slot_mask;
+        state.adc_trigger_down_mask = raw.adc_trigger_down_mask;
+        state.adc_callback_down_mask = raw.adc_callback_down_mask;
+        std::copy_n(raw.pwm_compare_before, 3, state.pwm_compare_before.begin());
+        std::copy_n(raw.pwm_compare_after, 3, state.pwm_compare_after.begin());
+        state.pwm_latch_sequence = raw.pwm_latch_sequence;
+        state.pwm_compare_valid = raw.pwm_compare_valid;
+    }
+    IRAM_ATTR void observe_current(const RawSample& raw, ParkFrame rotor, float speed) {
+        auto& obs = state.observer;
+        if (obs.mode == ObserverMode::raw) return;
+        const uint32_t started = esp_cpu_get_cycle_count();
+        obs.phases = {raw.phase[0], raw.phase[1]};
+        if (raw.adc_window_after_mask != 7 || !raw.pwm_compare_valid) {
+            current_observer_.reset();
+            obs.estimate = {};
+            obs.estimate.result = ObserverResult::invalid;
+        } else {
+            const auto compare = [](const uint16_t* c) { return CarrierCompare{c[0], c[1], c[2]}; };
+            const CurrentFrame frame{static_cast<uint32_t>(raw.timestamp_us), raw.pwm_latch_sequence,
+                raw.phase_skew_us, {raw.phase[0], raw.phase[1]},
+                {state.currents[raw.phase[0]], state.currents[raw.phase[1]]}, state.bus_voltage_used,
+                speed, rotor, compare(raw.adc_pwm_compare_before[0]), compare(raw.adc_pwm_compare_after[1]),
+                compare(raw.adc_pwm_compare_after[2])};
+            obs.estimate = current_observer_.step(frame);
+        }
+        const auto result = obs.estimate.result;
+        if (result == ObserverResult::gap) ++obs.gaps;
+        if (result == ObserverResult::mismatch) ++obs.mismatches;
+        if (result == ObserverResult::single_phase) ++obs.single_phase;
+        if (result == ObserverResult::invalid) ++obs.invalid;
+        if (obs.estimate.valid()) {
+            ++obs.updates;
+            if (obs.estimate.downweighted) ++obs.downweighted;
+        }
+        obs.cycles = esp_cpu_get_cycle_count() - started;
+        obs.max_cycles = std::max(obs.max_cycles, obs.cycles);
+        obs.total_cycles += obs.cycles;
+        ++obs.calls;
+    }
+#if CONFIG_KNOB_CURRENT_TRACE
+    IRAM_ATTR void record_current_trace(DiagnosticSample& sample, const RawSample& raw, float electrical) {
+        auto& trace = sample.trace;
+        trace.sample_us = static_cast<uint32_t>(raw.timestamp_us);
+        trace.latch = raw.pwm_latch_sequence;
+        trace.skew_us = raw.phase_skew_us;
+        trace.electrical = electrical;
+        trace.bus = state.bus_voltage_used;
+        const auto& obs = state.observer;
+        trace.id = obs.estimate.dq.d;
+        trace.iq = obs.estimate.dq.q;
+        trace.resistance = obs.estimate.resistance;
+        trace.observer_result = static_cast<uint8_t>(obs.estimate.result);
+        trace.used = obs.used;
+        trace.observer_cycles = obs.cycles;
+        for (int p = 0; p < 3; ++p) {
+            trace.compare[0][p] = raw.adc_pwm_compare_before[0][p];
+            trace.compare[1][p] = raw.adc_pwm_compare_after[1][p];
+            trace.compare[2][p] = raw.adc_pwm_compare_after[2][p];
+        }
+    }
+#endif
     IRAM_ATTR void control(const RawSample& raw, float dt, float frame_dt, int64_t now) {
         const auto& c = state.config;
-        state.rejected = raw.rejected; state.sample_us = raw.duration_ticks / 80.0f;
         if (state.state == State::offsets) {
             // Allow zero duty to commit before waking the bridge; wait for CSA startup.
             if (now - stage_start_ > 10000 && !wake_) { board_.enable(true); wake_ = true; }
@@ -570,32 +784,27 @@ private:
             if (offsets_.error()) { fail(offsets_.error()); return; }
             if (!offsets_.complete()) return;
             state.offsets = offsets_.means();
+            if (!calibrating_ && state.observer.mode != ObserverMode::raw)
+                current_observer_.set_noise(state.offset_noise_a);
             state.current_trip_limit = overcurrent_threshold(calibrating_ ? calibration_plan_.max_current : c.current_limit);
             board_.set_trip(state.offsets, c.sense_gain, state.current_trip_limit);
             if (calibrating_) {
                 if (!calibration_sequence_.start(calibration_plan_, now)) { fail("calibration_parameters"); return; }
                 state.state = State::align; stage_start_ = now;
-                update_calibration_report(now);
             }
             else {
                 state.state = State::active;
                 haptic_.reset(angle_.angle(), std::clamp(0,c.min_position,c.max_position));
                 reference_haptic_.reset(angle_.angle(), static_cast<int>(c.mode) - 4, reference_config(c.mode));
                 reset_frictionless(); haptic_speed_.reset(); haptic_transition_.reset();
+                state.endstop_released_turns = 0;
             }
             return;
         }
         if (!energized()) return;
 #if CONFIG_KNOB_DIAGNOSTICS
-        if (test_started_ && state.diagnostic.busy && state.diagnostic.stage < 4 &&
-            state.diagnostic.axis == DiagnosticAxis::q) {
-            if (std::abs(angle_.velocity()) > 75) { fail("diagnostic_speed_guard"); return; }
-            const int64_t elapsed = now - test_started_;
-            if (elapsed >= test_plan_.drive_us + test_plan_.observe_us) {
-                state.diagnostic.stage = 4; halt(); return;
-            }
-            state.diagnostic.stage = elapsed < test_plan_.drive_us ? 2 : 3;
-        }
+        // update_diagnostic_deadline() has already checked both time and
+        // mechanical travel using this tick's encoder frame, even if ADC fails.
 #endif
         float sum = 0;
         for (int k = 0; k < 2; ++k) {
@@ -629,9 +838,6 @@ private:
             capture_fault_sample(raw, static_cast<int>(frame_dt * 1000000 + .5f), now);
             state.fault_currents = state.currents; state.fault_current_valid = true;
             state.fault_current_trip_limit = state.current_trip_limit;
-            state.fault_angle = state.angle;
-            state.fault_velocity = state.velocity;
-            state.fault_velocity_fast = state.velocity_fast;
             fail("overcurrent"); return;
         }
         float electrical = wrap(state.calibration.direction * state.calibration.pole_pairs * sample_angle_ - state.calibration.electrical_zero);
@@ -643,14 +849,22 @@ private:
 #if CONFIG_KNOB_DIAGNOSTICS
         d_test = state.diagnostic.busy && state.diagnostic.axis == DiagnosticAxis::d;
         d_observing = d_test && state.diagnostic.stage != 2;
+        if (d_test) electrical = test_electrical_;
 #endif
+        ParkFrame rotor{};
+        float electrical_velocity = 0;
         if (state.state == State::active) {
+            // Consume the two ADC measurements before evaluating haptics.
+            // Neither the estimator nor the overload checks see a new demand.
+            rotor = park_frame(electrical);
+            if (!d_test) electrical_velocity = state.calibration.direction *
+                state.calibration.pole_pairs * angle_.haptic_velocity();
+            observe_current(raw, rotor, electrical_velocity);
             if (d_test) {
 #if CONFIG_KNOB_DIAGNOSTICS
                 // A stationary stator vector can settle the unloaded rotor;
                 // following the rotor would turn calibration error into a
                 // persistent torque. Diagnostic Id/Iq use this fixed frame.
-                electrical = test_electrical_;
                 target.d = d_observing ? 0 : diagnostic_d_target(test_plan_, now - test_started_);
                 state.target = 0; state.haptic_scale = 0;
                 state.speed_limited = state.haptic_paused = false;
@@ -661,6 +875,17 @@ private:
 #if CONFIG_KNOB_DIAGNOSTICS
                 drive_override = state.diagnostic.busy && state.diagnostic.stage == 2;
 #endif
+                if (!drive_override && state.observer.mode == ObserverMode::ekf_ff &&
+                    haptic_speed_.resuming(angle_.velocity(), dt)) {
+                    // Recover at the same physical terminal orientation. Do
+                    // not alter encoder turns, electrical angle or USB motion.
+                    if (c.mode == Mode::bounded)
+                        state.endstop_released_turns += haptic_.release_endstop(c, angle_.angle());
+                    else if (reference_mode(c.mode) && c.mode != Mode::frictionless)
+                        state.endstop_released_turns += reference_haptic_.release_endstop(reference_config(c.mode), angle_.angle());
+                }
+                float mode_limit = reference_mode(c.mode) && c.mode != Mode::frictionless ?
+                    std::min(c.current_limit, reference_current_limit) : c.current_limit;
                 if (c.mode == Mode::frictionless) {
                     // Keep the familiar USB angle/count telemetry in free rotation.
                     Config tracking = c; tracking.mode = Mode::free;
@@ -672,9 +897,17 @@ private:
                     state.frictionless_correction = frictionless_.correction();
                     state.frictionless_feedforward = frictionless_.feedforward();
                 } else if (reference_mode(c.mode)) {
+                    const auto& ref = reference_config(c.mode);
+                    const auto response = detent_response(ref.strength, ref.width);
+                    mode_limit = std::min(mode_limit, response.current_limit);
                     state.target = reference_haptic_.step(static_cast<int>(c.mode) - 4,
-                        reference_config(c.mode), output_angle_, angle_.haptic_velocity(), dt, c.current_limit);
-                } else state.target = haptic_.step(c, output_angle_, angle_.haptic_velocity());
+                        ref, output_angle_, angle_.haptic_velocity(), dt, c.current_limit, response);
+                } else {
+                    const auto response = c.mode == Mode::free ?
+                        DetentResponse{} : detent_response(c.strength, c.width);
+                    mode_limit = std::min(mode_limit, response.current_limit);
+                    state.target = haptic_.step(c, output_angle_, angle_.haptic_velocity(), response, dt);
+                }
 #if CONFIG_KNOB_DIAGNOSTICS
                 if (torque_hold_.active()) state.target = torque_hold_.current();
 #endif
@@ -683,8 +916,8 @@ private:
                     if (elapsed < 6000) state.target += elapsed < 3000 ? 0.08f : -0.08f;
                     else pulse_start_ = 0;
                 }
-                const float mode_limit = reference_mode(c.mode) && c.mode != Mode::frictionless ?
-                    std::min(c.current_limit, reference_current_limit) : c.current_limit;
+                // Mode handover and a concurrent UI pulse cannot restore
+                // a previous, larger torque budget during a fast reversal.
                 state.target = haptic_transition_.step(state.target, mode_limit, dt);
                 zero_torque_intent = state.target == 0;
                 state.target = haptic_speed_.step(state.target, angle_.velocity(), mode_limit, dt);
@@ -712,26 +945,32 @@ private:
             input.output_voltage = std::sqrt(state.voltage_d * state.voltage_d + state.voltage_q * state.voltage_q);
             input.available_voltage_limit = state.effective_voltage_limit;
             const auto command = calibration_sequence_.tick(input);
-            update_calibration_report(now);
             if (command.error) { fail(command.error); return; }
             if (command.done) {
+                // The sequence has completed. Stop before validating the
+                // candidate, without turning completion into a cancellation.
+                calibrating_ = false;
+                halt();
+                update_calibration_report(now);
                 const auto candidate = calibration_sequence_.candidate();
                 if (!valid_calibration(candidate) || !valid_calibration_quality(state.calibration_report.quality)) {
+                    mark_calibration_incomplete("calibration_quality_invalid");
                     fail("calibration_quality_invalid"); return;
                 }
                 state.calibration = candidate;
                 state.calibration_quality = state.calibration_report.quality;
-                calibrating_ = false; halt(); return;
+                return;
             }
             const auto stage = calibration_sequence_.report().stage;
             state.state = stage == CalibrationStage::forward || stage == CalibrationStage::reverse ? State::sweep :
                 stage == CalibrationStage::verify || stage == CalibrationStage::evaluate ? State::settle : State::align;
             electrical = wrap(command.angle); target.d = command.current;
+            rotor = park_frame(electrical);
             calibration_voltage_mode = command.voltage_mode;
             calibration_voltage = command.voltage_d;
             if (command.reset_controller) current_loop_.reset();
         }
-        const Dq measured = park(state.currents, electrical);
+        const Dq measured = park(state.currents, rotor);
         if (state.state == State::active) {
             // Foldback and budget recovery also require observed current;
             // elapsed blind time must not replenish the operating budget.
@@ -760,23 +999,63 @@ private:
         state.quiet_output = d_observing || quiet_output_.step(state.state == State::active &&
                                                               c.mode != Mode::frictionless && zero_torque_intent,
                                                               angle_.velocity(), dt);
+        auto& obs = state.observer;
+        obs.used = state.state == State::active && !state.quiet_output && obs.estimate.valid() &&
+            (obs.mode == ObserverMode::ekf || obs.mode == ObserverMode::ekf_ff);
+        if (obs.used) ++obs.applied;
+        const bool winding_active = state.state == State::active && obs.mode == ObserverMode::ekf_ff;
+        CurrentFeedback::Result feedback{c.current_kp};
+        if (winding_active && !state.quiet_output) {
+            feedback = current_feedback_.step(obs.estimate, c.current_kp, target, measured,
+                state.current_limited ? 0.f : state.current_target_limit, electrical_velocity, d_test);
+            if (feedback.zero || feedback.gain < c.current_kp) {
+                if (obs.estimate.result == ObserverResult::mismatch) ++obs.fallback_limited;
+                else ++obs.recovery_limited;
+            }
+        } else current_feedback_.reset();
+        const bool force_zero = state.quiet_output || feedback.zero;
         Dq voltage{};
-        if (state.quiet_output) current_loop_.reset();
+        if (force_zero) { current_loop_.reset(); winding_.reset(); }
         else if (calibration_voltage_mode) {
             current_loop_.reset(); voltage.d = std::clamp(calibration_voltage, -limit, limit);
         }
-        else voltage = current_loop_.step({target.d - measured.d, target.q - measured.q}, dt,
-            c.current_kp, c.current_ki, limit, {resistance * target.d, resistance * target.q});
+        else {
+            Dq ff{resistance * target.d, resistance * target.q};
+            if (winding_active) {
+                // The delayed setpoint term compensates P, so use the same
+                // gain when a bad pair restricts P. R*i is independent.
+                ff = winding_.step(target, feedback.gain, obs.estimate.result == ObserverResult::tracked);
+                ff.q += state.haptic_scale * winding_.back_emf(electrical_velocity, dt);
+                if (!d_test && obs.estimate.result == ObserverResult::tracked)
+                    current_loop_.unwind_emf(winding_.emf_release());
+            }
+            if (state.observer.used) {
+                // P acts on the estimate. Keep the integral, anti-windup,
+                // current budget and both protection paths on actual samples.
+                const Dq estimate = state.observer.estimate.dq;
+                ff.d += feedback.gain * (measured.d - estimate.d);
+                ff.q += feedback.gain * (measured.q - estimate.q);
+            }
+            voltage = current_loop_.step({target.d - measured.d, target.q - measured.q}, dt,
+                feedback.gain, c.current_ki, limit, ff);
+        }
         // Park uses the acquisition angle. The HAL predicts the actual shadow
         // latch from PWM phase and queues the resulting duty in one operation.
-        const float electrical_velocity = state.state == State::active && !d_test ?
-            state.calibration.direction * state.calibration.pole_pairs * angle_.haptic_velocity() : 0;
-        if (state.quiet_output) {
+        if (force_zero) {
             state.duty = {}; state.pwm_apply_delay_us = 0;
-            if (board_.write_duty({0, 0, 0}) != ESP_OK) { fail("pwm_failure"); return; }
+            // Only natural rest after the quiet timer has elapsed may wait
+            // for the second ADC phase. Fault, stop and recovery never do.
+            const bool rest = state.quiet_output && state.state == State::active &&
+                              !d_test && !state.haptic_paused && !state.speed_limited;
+            const auto written = rest ? board_.write_rest() : board_.write_duty({0, 0, 0});
+            if (written != ESP_OK) { fail("pwm_failure"); return; }
         } else {
-            const esp_err_t written = board_.write_voltage(voltage, electrical, electrical_velocity, raw.timestamp_us,
-                state.bus_voltage_used, state.duty, state.pwm_apply_delay_us);
+            // Keep the latch fixed across EKF re-seeding and raw fallbacks.
+            // Shadow, calibration and legacy feedback retain their timing.
+            const bool fixed_latch = state.state == State::active &&
+                (obs.mode == ObserverMode::ekf || obs.mode == ObserverMode::ekf_ff);
+            const esp_err_t written = board_.write_voltage(voltage, electrical, electrical_velocity, raw,
+                state.bus_voltage_used, state.duty, state.pwm_apply_delay_us, fixed_latch);
             // A busy shadow-commit interval keeps the previous coherent command.
             // The next fresh control update retries without dropping the bridge.
             if (written == ESP_ERR_TIMEOUT) { ++state.pwm_deferred; return; }
@@ -795,7 +1074,14 @@ private:
             // Size capture cadence to the complete bounded run, including its
             // release tail; long FR-L tests must not fill the buffer early.
             const int capture_period_us = diagnostic_capture_period_us(test_plan_);
-            if ((!test_sampled_ || now - test_sampled_ >= capture_period_us) && diagnostic.count < diagnostic_capacity) {
+            // Normal decimation can miss the first braking pulse. A release
+            // trace starts 4 ms before handoff without changing the drive.
+            const int lead_us = test_plan_.profile == DiagnosticProfile::step ? 90000 :
+                test_plan_.profile == DiagnosticProfile::travel ? 0 : 4000;
+            const bool capture = test_plan_.profile != DiagnosticProfile::normal
+                ? now - test_started_ >= test_plan_.drive_us - lead_us
+                : !test_sampled_ || now - test_sampled_ >= capture_period_us;
+            if (capture && diagnostic.count < diagnostic_capacity) {
                 test_sampled_ = now;
                 test_samples_[diagnostic.count++] = {
                     static_cast<uint32_t>(now - test_started_), angle_.angle(), angle_.velocity(), state.target,
@@ -808,9 +1094,12 @@ private:
                     static_cast<int16_t>(raw.start_tick), static_cast<int16_t>(raw.end_tick), state.target_d,
                     static_cast<float>(state.frictionless_phase), state.frictionless_reference,
                     state.frictionless_correction, state.frictionless_feedforward};
+#if CONFIG_KNOB_CURRENT_TRACE
+                record_current_trace(test_samples_[diagnostic.count - 1], raw, electrical);
+#endif
             }
         }
-        // Diagnostic builds keep the preceding ~410 ms at the full control
+        // Diagnostic builds keep the last diagnostic_capacity samples at full
         // rate during a manual session. Freeze on disable/fault; reuse the
         // test buffer without sampling interrupts or slow USB status polling.
         if (!diagnostic.busy && state.state == State::active) {
@@ -830,12 +1119,17 @@ private:
                 static_cast<int16_t>(raw.start_tick), static_cast<int16_t>(raw.end_tick), state.target_d,
                 static_cast<float>(state.frictionless_phase), state.frictionless_reference,
                 state.frictionless_correction, state.frictionless_feedforward};
+#if CONFIG_KNOB_CURRENT_TRACE
+            record_current_trace(test_samples_[capture_next_], raw, electrical);
+#endif
             capture_next_ = (capture_next_ + 1) % diagnostic_capacity;
             diagnostic.count = std::min(diagnostic_capacity, diagnostic.count + 1);
         }
 #endif
     }
-    void update_calibration_report(int64_t now) {
+    // The sequence owns the live evidence. Copy it for a reply or a terminal
+    // decision only, outside the normal ADC-to-PWM path.
+    IRAM_ATTR void update_calibration_report(int64_t now) {
         const auto& report = calibration_sequence_.report();
         auto& result = state.calibration_report;
         result.stage = calibration_stage_name(report.stage);
@@ -844,16 +1138,22 @@ private:
         result.attempts = report.attempts; result.point = report.point_index;
         result.elapsed_s = (now - calibration_started_) * 1e-6f;
         result.phase_response = report.phase_currents;
+        result.reverse_phase_response = report.reverse_phase_currents;
         result.observed_d = report.observed_d; result.observed_q = report.observed_q;
         result.tracking_error = report.tracking_error; result.saturation_fraction = report.saturation_fraction;
         auto& q = result.quality;
-        q.method = report.passed ? 1 : 0;
+        q.method = report.passed ? calibration_quality_method : 0;
         q.current = report.current; q.voltage_limit = report.voltage_limit;
         q.forward_points = report.forward_points; q.reverse_points = report.reverse_points;
         q.verification_points = report.verify_points;
         q.phase_check_passed = report.phase_check_passed;
         const auto& fit = report.fit_result;
         result.zero_forward = fit.forward_zero; result.zero_reverse = fit.reverse_zero;
+        result.observed_angle = report.observed_angle;
+        result.observed_command = report.observed_command;
+        result.mechanical_range = report.mechanical_range;
+        result.verification_errors = report.verification_errors;
+        result.verification_samples = report.verification_samples;
         q.measured_pole_pairs = fit.pole_pairs;
         q.forward_pole_pairs = fit.forward_pole_pairs; q.reverse_pole_pairs = fit.reverse_pole_pairs;
         q.direction_difference = fit.direction_difference; q.hysteresis_max = fit.hysteresis_max;
@@ -861,10 +1161,23 @@ private:
         q.verification_max = report.verification_max;
     }
     void IRAM_ATTR main() override {
+#if CONFIG_KNOB_OBSERVER_EKF_FF
+        reset_observer(ObserverMode::ekf_ff);
+#elif CONFIG_KNOB_OBSERVER_EKF
+        reset_observer(ObserverMode::ekf);
+#elif CONFIG_KNOB_OBSERVER_SHADOW
+        reset_observer(ObserverMode::shadow);
+#else
+        reset_observer(ObserverMode::raw);
+#endif
         state.current_trip_limit = overcurrent_threshold(state.config.current_limit);
         heartbeat_ = Board::esp_time();
         ready_ = setup_board();
         if (!ready_) fail("hardware_init_failed");
+        // FreeRTOS always copies the whole request. Do not construct a
+        // new bank of mode configurations every time the queue is empty.
+        Request request{};
+        RawSample raw{};
         while (!should_exit()) {
             if (ready_) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5)); else vTaskDelay(pdMS_TO_TICKS(5));
             int64_t now = Board::esp_time();
@@ -879,7 +1192,7 @@ private:
                 if (now - calibration_started_ > 121000000) fail("calibration_timeout");
                 else if (state.state != State::offsets) {
                     const auto command = calibration_sequence_.check_timeout(now);
-                    if (command.error) { update_calibration_report(now); fail(command.error); }
+                    if (command.error) fail(command.error);
                     else if (command.reset_controller) {
                         current_loop_.reset();
                         if (command.current == 0 && command.voltage_d == 0) {
@@ -893,38 +1206,63 @@ private:
             if (state.state == State::active && torque_hold_.must_stop(now, angle_.angle(), angle_.velocity())) halt();
             update_diagnostic_deadline(now);
 #endif
-            Request request{};
             bool received = xQueueReceive(requests, &request, 0) == pdTRUE;
-            QueueHandle_t reply_queue = replies;
 #if CONFIG_KNOB_DIAGNOSTICS
             if (!received && xQueueReceive(test_requests, &request, 0) == pdTRUE) {
-                received = true; request.test_command = true; reply_queue = test_replies;
+                received = true; request.test_command = true;
             }
 #endif
             if (received) {
+#if CONFIG_KNOB_DIAGNOSTICS
+                if (!request.test_command && raw.timestamp_us) copy_adc_timing(raw);
+#else
+                if (raw.timestamp_us) copy_adc_timing(raw);
+#endif
                 const char* error = command(request, now);
+                if (calibrating_ && state.state != State::offsets) update_calibration_report(now);
                 // Scanning the unused stack on every status request can take
                 // a feedback period. Read its watermark only after stopping;
                 // the retained low-water mark still captures prior peak use.
-                if (!energized()) state.control_stack_free = uxTaskGetStackHighWaterMark(nullptr);
+                if (!energized() && stack_check_pending_) {
+                    state.control_stack_free = uxTaskGetStackHighWaterMark(nullptr);
+                    stack_check_pending_ = false;
+                }
                 // Well-formed but refused commands cannot renew torque either.
                 if (!error && request.renew_lease) heartbeat_ = now;
-                Reply reply{error, state, request.id};
-                reply.reference_defaults = !error && request.op == Op::status && request.reference_defaults;
 #if CONFIG_KNOB_DIAGNOSTICS
-                if (!error && request.op == Op::diagnostic_read) {
-                    reply.diagnostic_offset = request.diagnostic_offset;
-                    reply.diagnostic_count = std::min(4, state.diagnostic.count - request.diagnostic_offset);
-                    const int first = state.diagnostic.stage == 7 && state.diagnostic.count == diagnostic_capacity
-                        ? capture_next_ : 0;
-                    for (int i = 0; i < reply.diagnostic_count; ++i)
-                        reply.diagnostic_samples[i] = test_samples_[(first + request.diagnostic_offset + i) % diagnostic_capacity];
-                }
+                if (request.test_command) {
+                    const TestReply response{request.id, error, state.config, state.state,
+                                             state.diagnostic.cancelled, state.diagnostic.stage};
+                    xQueueOverwrite(test_replies, &response);
+                } else
 #endif
-                xQueueOverwrite(reply_queue, &reply);
+                {
+                    auto* slot = replies.acquire();
+                    if (!slot) { fail("console_queue_failure"); continue; }
+                    Reply& reply = *slot;
+                    reply.error = error;
+                    reply.snapshot = state;
+                    reply.request_id = request.id;
+                    reply.reference_defaults = !error && request.op == Op::status && request.reference_defaults;
+#if CONFIG_KNOB_DIAGNOSTICS
+                    reply.diagnostic_offset = reply.diagnostic_count = 0;
+                    if (!error && request.op == Op::diagnostic_read) {
+                        reply.diagnostic_offset = request.diagnostic_offset;
+                        reply.diagnostic_count = std::min(4, state.diagnostic.count - request.diagnostic_offset);
+                        const int first = state.diagnostic.stage == 7 && state.diagnostic.count == diagnostic_capacity
+                            ? capture_next_ : 0;
+                        for (int i = 0; i < reply.diagnostic_count; ++i)
+                            reply.diagnostic_samples[i] = test_samples_[(first + request.diagnostic_offset + i) % diagnostic_capacity];
+                    }
+#endif
+                    replies.publish(slot);
+                }
                 // A hardware restart can take milliseconds; resume with a new
                 // timestamp rather than compare new samples with pre-restart now.
-                if (request.op == Op::restart_sampling || request.op == Op::clear) continue;
+                if (request.op == Op::restart_sampling || request.op == Op::clear) {
+                    raw = {};
+                    continue;
+                }
             }
             usb::input_allowed.store(ready_ && (state.state == State::idle || state.state == State::active), std::memory_order_relaxed);
             if (!ready_) continue;
@@ -934,7 +1272,7 @@ private:
 #if CONFIG_KNOB_HOST_LEASE_MS > 0
             if (energized() && now - heartbeat_ > CONFIG_KNOB_HOST_LEASE_MS * 1000LL) { fail("host_timeout"); continue; }
 #endif
-            const auto raw = board_.sample();
+            board_.sample(raw);
             now = Board::esp_time();
             state.pwm_peak_duty = board_.peak_duty();
             state.pwm_full_duty_cycles = board_.full_duty_cycles();
@@ -957,36 +1295,6 @@ private:
             if (new_sample) last_sequence_ = raw.sequence;
             state.current_valid = false;
             state.rejected = raw.rejected; state.sample_us = raw.duration_ticks / 80.0f;
-            state.sample_start_tick = raw.start_tick; state.sample_end_tick = raw.end_tick;
-            std::copy_n(raw.adc_slot_words, 3, state.adc_slot_words.begin());
-            std::copy_n(raw.adc_trigger_ticks, 3, state.adc_trigger_ticks.begin());
-            std::copy_n(raw.adc_callback_ticks, 3, state.adc_callback_ticks.begin());
-            std::copy_n(raw.adc_trigger_sar, 3, state.adc_trigger_sar.begin());
-            std::copy_n(raw.adc_callback_sar, 3, state.adc_callback_sar.begin());
-            std::copy_n(raw.adc_callback_elapsed_us, 3, state.adc_callback_elapsed_us.begin());
-            std::copy_n(raw.adc_trigger_elapsed_us, 3, state.adc_trigger_elapsed_us.begin());
-            for (int slot = 0; slot < 3; ++slot) {
-                std::copy_n(raw.adc_pwm_compare_before[slot], 3, state.adc_pwm_compare_before[slot].begin());
-                std::copy_n(raw.adc_pwm_compare_after[slot], 3, state.adc_pwm_compare_after[slot].begin());
-            }
-            state.phase_skew_us = raw.phase_skew_us;
-            state.adc_completed_mask = raw.adc_completed_mask;
-            state.adc_done_mask = raw.adc_done_mask;
-            state.adc_done_raw_mask = raw.adc_done_raw_mask;
-            state.adc_done_down_mask = raw.adc_done_down_mask;
-            std::copy_n(raw.adc_done_ticks, 3, state.adc_done_ticks.begin());
-            std::copy_n(raw.adc_done_words, 3, state.adc_done_words.begin());
-            std::copy_n(raw.adc_armed_words, 3, state.adc_armed_words.begin());
-            std::copy_n(raw.current_words, 2, state.adc_current_words.begin());
-            std::copy_n(raw.adc_done_elapsed_us, 3, state.adc_done_elapsed_us.begin());
-            state.adc_window_after_mask = raw.adc_window_after_mask;
-            state.adc_slot_mask = raw.adc_slot_mask;
-            state.adc_trigger_down_mask = raw.adc_trigger_down_mask;
-            state.adc_callback_down_mask = raw.adc_callback_down_mask;
-            std::copy_n(raw.pwm_compare_before, 3, state.pwm_compare_before.begin());
-            std::copy_n(raw.pwm_compare_after, 3, state.pwm_compare_after.begin());
-            state.pwm_latch_sequence = raw.pwm_latch_sequence;
-            state.pwm_compare_valid = raw.pwm_compare_valid;
             const float elapsed_dt = last_sample_ && new_sample ?
                 (raw.timestamp_us - last_sample_) * 0.000001f : 1.0f / Board::control_hz;
             const float frame_dt = SamplingRecovery::integration_dt(elapsed_dt);
@@ -1011,6 +1319,13 @@ private:
                 }
                 if (!angle_.update(encoder.angle, encoder_dt)) { fail("encoder_jump"); continue; }
                 state.angle = angle_.angle(); state.velocity = angle_.velocity(); state.velocity_fast = angle_.haptic_velocity();
+                state.detent_speed = angle_.detent_speed();
+                state.reversal_speed = angle_.reversal_speed();
+#if CONFIG_KNOB_DIAGNOSTICS && CONFIG_KNOB_CURRENT_TRACE
+                if (state.diagnostic.busy && state.diagnostic.stage == 3 && state.diagnostic.travel_handoff_us)
+                    state.diagnostic.tail.observe(encoder.timestamp_us - test_started_ - test_plan_.drive_us,
+                                                  state.angle, state.velocity_fast);
+#endif
             }
 #if CONFIG_KNOB_DIAGNOSTICS
             update_diagnostic_deadline(now);
@@ -1027,7 +1342,7 @@ private:
                 ++state.encoder_timing_skips;
                 if (calibrating_ && state.state != State::offsets) {
                     const auto command = calibration_sequence_.invalidate(now);
-                    if (command.error) { update_calibration_report(now); fail(command.error); continue; }
+                    if (command.error) { fail(command.error); continue; }
                 }
                 if (energized() && encoder_action == EncoderFreshnessAction::zero_voltage)
                     zero_for_feedback_recovery();
@@ -1040,6 +1355,7 @@ private:
             output_angle_ = angle_.haptic_angle(
                 std::clamp((now - last_encoder_) * 1e-6f + encoder_config::sensor_latency_s, 0.0f, .002f));
             if (energized()) {
+                stack_check_pending_ = true;
                 if (board_.trip()) {
                     if (board_.trip() == 1) capture_overcurrent();
                     fail(board_.trip() == 1 ? "overcurrent_isr" : "control_watchdog"); continue;
@@ -1050,25 +1366,27 @@ private:
                     fail("calibration_motion_too_fast"); continue;
                 }
             }
-            state.rejected = raw.rejected; state.sample_us = raw.duration_ticks / 80.0f;
             if (!valid_sample) {
                 // A request/duplicate notification can revisit a still-fresh
                 // frame. It contributes no evidence, but is not a rejected
                 // measurement and must not erase the qualification window.
-                if (calibrating_ && state.state != State::offsets &&
-                    (new_sample || now - raw.timestamp_us > SamplingRecovery::maximum_sample_age_us)) {
+                const bool in_sequence = calibrating_ && state.state != State::offsets;
+                const bool already_paused = in_sequence && calibration_sequence_.feedback_paused();
+                const bool rejected = new_sample || now - raw.timestamp_us > SamplingRecovery::maximum_sample_age_us;
+                if (in_sequence && rejected) {
                     const auto command = calibration_sequence_.invalidate(now);
-                    if (command.error) { update_calibration_report(now); fail(command.error); continue; }
-                    if (command.reset_controller) zero_for_feedback_recovery();
+                    if (command.error) { fail(command.error); continue; }
                 }
                 current_trip_filter_.step(CurrentTripLevel::invalid, 0);
-                if (new_sample || now - raw.timestamp_us > SamplingRecovery::maximum_sample_age_us) {
+                if (rejected) {
                     ++state.timing_skips;
                     ++state.adc_timing_skips;
                 }
-                if (energized() && sampling_recovery_.observe(false, now)) {
-                    // Reopen current windows without a latched fault or driver
-                    // disable. PI resumes from zero on the next good sample.
+                // A planned PI reset at a probe boundary is not a loss of
+                // feedback. Honor both pause deadlines, once per actual gap.
+                const bool adc_pause = energized() && sampling_recovery_.observe(false, now);
+                const bool calibration_pause = in_sequence && calibration_sequence_.feedback_paused();
+                if (!already_paused && (adc_pause || calibration_pause)) {
                     zero_for_feedback_recovery();
                 }
                 continue;
@@ -1100,12 +1418,7 @@ private:
     bool transact(const Request& request, Reply& reply, int64_t deadline) {
         if (xQueueSend(motor_.requests, &request, pdMS_TO_TICKS(20)) != pdTRUE) return false;
         while (Board::esp_time() < deadline) {
-            Reply received{};
-            if (xQueueReceive(motor_.replies, &received, pdMS_TO_TICKS(10)) == pdTRUE &&
-                received.request_id == request.id) {
-                reply = received;
-                return true;
-            }
+            if (motor_.replies.receive(request.id, reply, pdMS_TO_TICKS(10))) return true;
         }
         return false;
     }
@@ -1151,6 +1464,8 @@ private:
             else if (!reply.error && request.op == Op::save) save_and_restart(request, reply);
             else if (!reply.error && (request.op == Op::wheel_enable || request.op == Op::wheel_disable))
                 usb::set_wheel_enabled(request.op == Op::wheel_enable);
+            else if (!reply.error && request.op == Op::wheel_configure)
+                usb::set_wheel_gain(request.wheel_gain);
         }
         cJSON* root = encode_reply(request.id, reply);
         if (!root) return;
@@ -1195,7 +1510,7 @@ public:
 private:
     Motor& motor_;
     int sequence_ = 0;
-    bool transact(Request request, Reply& reply) {
+    bool transact(Request request, TestReply& reply) {
         request.id = ++sequence_;
         if (xQueueSend(motor_.test_requests, &request, pdMS_TO_TICKS(50)) != pdTRUE) return false;
         const int64_t deadline = Board::esp_time() + 200000;
@@ -1205,11 +1520,11 @@ private:
         return false;
     }
     void run(const DiagnosticPlan& plan) {
-        Reply reply{};
+        TestReply reply{};
         Request request{};
         const bool have_original = transact(request, reply);
-        const Config original = reply.snapshot.config;
-        bool ready = have_original && !reply.snapshot.diagnostic.cancelled && !should_exit();
+        const Config original = reply.config;
+        bool ready = have_original && !reply.cancelled && !should_exit();
         if (ready) {
             request.op = Op::configure; request.config = original; request.config.mode = plan.mode;
             ready = transact(request, reply);
@@ -1222,9 +1537,9 @@ private:
             const int64_t deadline = Board::esp_time() + 2000000;
             while (!should_exit() && Board::esp_time() < deadline) {
                 request.op = Op::status;
-                if (!transact(request, reply) || reply.snapshot.diagnostic.cancelled ||
-                    reply.snapshot.state == State::fault) break;
-                if (reply.snapshot.state == State::active) { ready = true; break; }
+                if (!transact(request, reply) || reply.cancelled ||
+                    reply.state == State::fault) break;
+                if (reply.state == State::active) { ready = true; break; }
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
         }
@@ -1234,8 +1549,8 @@ private:
             const int64_t deadline = Board::esp_time() + int64_t(plan.drive_us) + plan.observe_us + 2000000;
             while (ready && !should_exit() && Board::esp_time() < deadline) {
                 request.op = Op::status;
-                if (!transact(request, reply) || reply.snapshot.diagnostic.stage >= 4 ||
-                    reply.snapshot.state == State::fault) break;
+                if (!transact(request, reply) || reply.stage >= 4 ||
+                    reply.state == State::fault) break;
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
         }
@@ -1267,12 +1582,12 @@ private:
         // Never erase unrelated NVS when recovery is needed.
         if (nvs_flash_init() != ESP_OK) return false;
         load_settings(motor_.state.config, motor_.state.calibration, motor_.state.calibration_quality, motor_.state.frictionless_config, motor_.state.reference_modes);
-        motor_.requests = xQueueCreate(1, sizeof(Request)); motor_.replies = xQueueCreate(1, sizeof(Reply));
-        if (!motor_.requests || !motor_.replies) return false;
+        motor_.requests = xQueueCreate(1, sizeof(Request));
+        if (!motor_.requests || !motor_.replies.initialize()) return false;
 #if CONFIG_KNOB_DIAGNOSTICS
         motor_.test_plans = xQueueCreate(1, sizeof(DiagnosticPlan));
         motor_.test_requests = xQueueCreate(1, sizeof(Request));
-        motor_.test_replies = xQueueCreate(1, sizeof(Reply));
+        motor_.test_replies = xQueueCreate(1, sizeof(TestReply));
         if (!motor_.test_plans || !motor_.test_requests || !motor_.test_replies) return false;
 #endif
 #if CONFIG_KNOB_CONSOLE_UART
@@ -1310,7 +1625,7 @@ private:
         if (motor_.test_replies) { vQueueDelete(motor_.test_replies); motor_.test_replies = nullptr; }
 #endif
         if (motor_.requests) { vQueueDelete(motor_.requests); motor_.requests = nullptr; }
-        if (motor_.replies) { vQueueDelete(motor_.replies); motor_.replies = nullptr; }
+        motor_.replies.shutdown();
         return true;
     }
 };

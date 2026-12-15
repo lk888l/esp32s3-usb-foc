@@ -24,7 +24,7 @@ CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 # Keep USB/protocol code cached alongside the IRAM-resident 5 kHz controller.
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
 
-# Native USB OTG composite CDC + relative-wheel HID (pointer/buttons stay zero).
+# Native USB OTG: CDC + one HID interface (Precision Touchpad / mouse-wheel fallback).
 CONFIG_TINYUSB_CDC_ENABLED=y
 CONFIG_TINYUSB_CDC_COUNT=1
 CONFIG_TINYUSB_CDC_RX_BUFSIZE=2048

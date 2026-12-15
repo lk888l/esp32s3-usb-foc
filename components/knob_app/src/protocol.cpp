@@ -86,8 +86,10 @@ const char* decode_request(const char* line, Request& r) {
     if (!cJSON_IsString(op)) return fail("invalid_op");
     struct NamedOp { const char* name; Op op; };
     constexpr NamedOp names[] = {{"status", Op::status}, {"configure", Op::configure}, {"calibrate", Op::calibrate},
+        {"observer", Op::observer},
         {"enable", Op::enable}, {"disable", Op::disable}, {"clear", Op::clear}, {"zero", Op::zero}, {"pulse", Op::pulse}, {"save", Op::save},
-        {"wheel_enable", Op::wheel_enable}, {"wheel_disable", Op::wheel_disable}
+        {"wheel_enable", Op::wheel_enable}, {"wheel_disable", Op::wheel_disable},
+        {"wheel_configure", Op::wheel_configure}
 #if CONFIG_KNOB_DIAGNOSTICS
         , {"diagnose", Op::diagnose}, {"diagnostic_read", Op::diagnostic_read}, {"diagnostic_hold", Op::diagnostic_hold},
         {"diagnostic_restore_calibration", Op::diagnostic_restore_calibration}
@@ -96,9 +98,26 @@ const char* decode_request(const char* line, Request& r) {
     bool found = false;
     for (auto n : names) if (!std::strcmp(op->valuestring, n.name)) { r.op = n.op; found = true; }
     if (!found) return fail("unknown_op");
+    if (r.op == Op::observer) {
+        const auto* mode = cJSON_GetObjectItemCaseSensitive(root, "mode");
+        if (!cJSON_IsString(mode)) return fail("observer_mode");
+        if (!std::strcmp(mode->valuestring, "raw")) r.observer_mode = ObserverMode::raw;
+        else if (!std::strcmp(mode->valuestring, "shadow")) r.observer_mode = ObserverMode::shadow;
+        else if (!std::strcmp(mode->valuestring, "ekf")) r.observer_mode = ObserverMode::ekf;
+        else if (!std::strcmp(mode->valuestring, "ekf_ff")) r.observer_mode = ObserverMode::ekf_ff;
+        else return fail("observer_mode");
+    }
     if (const auto* defaults = cJSON_GetObjectItemCaseSensitive(root, "reference_defaults")) {
         if (r.op != Op::status || !cJSON_IsBool(defaults)) return fail("reference_defaults_status_only");
         r.reference_defaults = cJSON_IsTrue(defaults);
+    }
+    if (r.op == Op::wheel_configure) {
+        const auto* wheel = cJSON_GetObjectItemCaseSensitive(root, "wheel");
+        if (!cJSON_IsObject(wheel)) return fail("wheel_config_required");
+        const auto* gain = cJSON_GetObjectItemCaseSensitive(wheel, "gain");
+        if (!cJSON_IsNumber(gain) || !std::isfinite(gain->valuedouble) ||
+            gain->valuedouble < .1 || gain->valuedouble > 10) return fail("wheel_gain_range");
+        r.wheel_gain = static_cast<float>(gain->valuedouble);
     }
     if (r.op == Op::calibrate) {
         struct Parameter { const char* name; float CalibrationPlan::*member; };
@@ -160,6 +179,24 @@ const char* decode_request(const char* line, Request& r) {
         r.diagnostic = {static_cast<Mode>(static_cast<int>(values[0])), static_cast<float>(values[1]),
             static_cast<float>(values[2]), static_cast<int>(values[3] * 1000), static_cast<int>(values[4] * 1000),
             d_axis ? DiagnosticAxis::d : DiagnosticAxis::q};
+        if (const auto* profile = cJSON_GetObjectItemCaseSensitive(root, "profile")) {
+#if CONFIG_KNOB_CURRENT_TRACE
+            if (!cJSON_IsString(profile)) return fail("diagnostic_profile");
+            if (!std::strcmp(profile->valuestring, "step")) r.diagnostic.profile = DiagnosticProfile::step;
+            else if (!std::strcmp(profile->valuestring, "release")) r.diagnostic.profile = DiagnosticProfile::release;
+            else if (!std::strcmp(profile->valuestring, "travel")) {
+                const auto* travel = cJSON_GetObjectItemCaseSensitive(root, "travel_rad");
+                if (!cJSON_IsNumber(travel) || !(travel->valuedouble >= .005 && travel->valuedouble <= 1.2))
+                    return fail("diagnostic_range");
+                r.diagnostic.profile = DiagnosticProfile::travel;
+                r.diagnostic.travel_rad = static_cast<float>(travel->valuedouble);
+            }
+            else return fail("diagnostic_profile");
+#else
+            (void)profile;
+            return fail("diagnostic_profile_unavailable");
+#endif
+        }
     }
     if (r.op == Op::diagnostic_read) {
         const auto* item = cJSON_GetObjectItemCaseSensitive(root, "offset");
@@ -216,7 +253,7 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddNumberToObject(root, "protocol", 1);
     cJSON_AddNumberToObject(root, "control_stack_free", s.control_stack_free);
     cJSON_AddNumberToObject(root, "console_stack_free", uxTaskGetStackHighWaterMark(nullptr));
-    cJSON_AddStringToObject(root, "firmware", "dma-v24-usb-wheel");
+    cJSON_AddStringToObject(root, "firmware", "dma-v31-capture");
     cJSON* wheel = cJSON_AddObjectToObject(root, "usb_wheel");
     const auto wheel_state = usb::wheel_status();
     cJSON_AddBoolToObject(wheel, "supported", true);
@@ -224,7 +261,16 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddBoolToObject(wheel, "mounted", wheel_state.mounted);
     cJSON_AddBoolToObject(wheel, "suspended", wheel_state.suspended);
     cJSON_AddBoolToObject(wheel, "ready", wheel_state.ready);
-    cJSON_AddNumberToObject(wheel, "steps_per_turn", usb::WheelTracker::steps_per_turn);
+    cJSON_AddStringToObject(wheel, "output_mode", wheel_state.touchpad_mode ? "touchpad" : "wheel");
+    cJSON_AddBoolToObject(wheel, "surface_enabled", wheel_state.surface_enabled);
+    cJSON_AddNumberToObject(wheel, "touchpad_units_per_turn",
+        usb::WheelTracker::steps_per_turn * usb::wheel_high_resolution * wheel_state.gain);
+    cJSON_AddBoolToObject(wheel, "high_resolution_supported", true);
+    cJSON_AddNumberToObject(wheel, "resolution_multiplier", wheel_state.resolution_multiplier);
+    cJSON_AddNumberToObject(wheel, "gain", wheel_state.gain);
+    cJSON_AddNumberToObject(wheel, "gain_min", usb::WheelTracker::minimum_gain);
+    cJSON_AddNumberToObject(wheel, "gain_max", usb::WheelTracker::maximum_gain);
+    cJSON_AddNumberToObject(wheel, "steps_per_turn", usb::WheelTracker::steps_per_turn * wheel_state.gain);
     cJSON_AddNumberToObject(wheel, "reports", wheel_state.reports);
     cJSON_AddNumberToObject(wheel, "steps", wheel_state.steps);
     cJSON_AddBoolToObject(root, "live_haptics_config", true);
@@ -316,12 +362,71 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddNumberToObject(root, "bus_voltage_measured", s.bus_sample.volts);
     cJSON_AddNumberToObject(root, "bus_voltage_error", s.bus_sample.error);
     cJSON_AddNumberToObject(root, "bus_voltage_divider", BusVoltageMonitor::divider_ratio);
+    if (BusVoltageMonitor::enabled) {
+        cJSON_AddNumberToObject(root, "bus_voltage_comparisons", s.bus_sample.comparisons);
+        cJSON_AddNumberToObject(root, "bus_voltage_raw_steps", s.bus_sample.raw_steps);
+        cJSON_AddNumberToObject(root, "bus_voltage_filtered_steps", s.bus_sample.filtered_steps);
+    }
     cJSON_AddStringToObject(root, "detent_profile", "smart_knob");
     cJSON_AddBoolToObject(root, "detent_quiet_velocity", false);
     cJSON_AddBoolToObject(root, "haptic_position_filter", false);
     cJSON_AddBoolToObject(root, "current_target_slew", false);
     cJSON_AddNumberToObject(root, "host_lease_ms", CONFIG_KNOB_HOST_LEASE_MS);
-    cJSON_AddNumberToObject(root, "current_feedforward_ohms", CONFIG_KNOB_PHASE_RESISTANCE_MILLIOHM * .001);
+    const auto& obs = s.observer;
+    if (obs.mode == ObserverMode::ekf_ff) {
+        // This is the interior detent envelope. Keep it separate from the
+        // configured current, electrical foldback and common haptic fade.
+        const int preset = mode - reference_mode_first;
+        const float strength = preset >= 0 && preset < reference_config_count
+            ? s.reference_modes[preset].strength : s.config.strength;
+        const float width = preset >= 0 && preset < reference_config_count
+            ? s.reference_modes[preset].width : s.config.width;
+        const auto response = WindingFeedforward::response(strength, width, s.config.current_limit,
+            s.effective_voltage_limit, s.detent_speed, s.velocity_fast, s.velocity_fast, s.reversal_speed);
+        auto* limits = cJSON_AddObjectToObject(root, "detent_limits");
+        cJSON_AddNumberToObject(limits, "speed", s.detent_speed);
+        cJSON_AddNumberToObject(limits, "reversal_speed", s.reversal_speed);
+        cJSON_AddNumberToObject(limits, "current_limit", response.current_limit);
+        cJSON_AddNumberToObject(limits, "spring_limit", response.spring_limit);
+        const float strength_limit = s.state == State::active ?
+            std::min(response.strength_limit, s.detent_strength_limit) : response.strength_limit;
+        cJSON_AddNumberToObject(limits, "strength_limit", strength_limit);
+        cJSON_AddNumberToObject(limits, "damping_floor", response.damping_floor);
+    }
+    cJSON_AddNumberToObject(root, "current_feedforward_ohms",
+        obs.mode == ObserverMode::ekf_ff ? WindingFeedforward::ohms : CONFIG_KNOB_PHASE_RESISTANCE_MILLIOHM * .001);
+    const bool valid_estimate = s.current_valid && obs.estimate.valid();
+    cJSON* observer = cJSON_AddObjectToObject(root, "current_observer");
+    const char* observer_modes[] = {"raw", "shadow", "ekf", "ekf_ff"};
+    const char* results[] = {"off", "seed", "tracked", "gap", "mismatch", "invalid", "single_phase"};
+    cJSON_AddStringToObject(observer, "mode", observer_modes[static_cast<int>(obs.mode)]);
+    cJSON_AddStringToObject(observer, "result", results[static_cast<int>(s.current_valid ?
+        obs.estimate.result : ObserverResult::off)]);
+    cJSON_AddBoolToObject(observer, "available", obs.available);
+    cJSON_AddBoolToObject(observer, "valid", valid_estimate);
+    cJSON_AddBoolToObject(observer, "used", valid_estimate && obs.used);
+    cJSON_AddNumberToObject(observer, "id", valid_estimate ? obs.estimate.dq.d : 0);
+    cJSON_AddNumberToObject(observer, "iq", valid_estimate ? obs.estimate.dq.q : 0);
+    if (valid_estimate) {
+        array(observer, "currents", obs.estimate.currents());
+        numeric_array(observer, "phases", obs.phases);
+        numeric_array(observer, "innovation_a", obs.estimate.residual);
+        cJSON_AddNumberToObject(observer, "common_a", obs.estimate.common_a);
+        numeric_array(observer, "disturbance_v", obs.estimate.disturbance_v);
+    }
+    cJSON_AddNumberToObject(observer, "resistance_ohm", valid_estimate ? obs.estimate.resistance : 0);
+    cJSON_AddNumberToObject(observer, "updates", obs.updates);
+    cJSON_AddNumberToObject(observer, "applied", obs.applied);
+    cJSON_AddNumberToObject(observer, "gaps", obs.gaps);
+    cJSON_AddNumberToObject(observer, "mismatches", obs.mismatches);
+    cJSON_AddNumberToObject(observer, "single_phase", obs.single_phase);
+    cJSON_AddNumberToObject(observer, "downweighted", obs.downweighted);
+    cJSON_AddNumberToObject(observer, "fallback_limited", obs.fallback_limited);
+    cJSON_AddNumberToObject(observer, "recovery_limited", obs.recovery_limited);
+    cJSON_AddNumberToObject(observer, "invalid", obs.invalid);
+    constexpr double cycles_per_us = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ;
+    cJSON_AddNumberToObject(observer, "mean_us", obs.calls ? obs.total_cycles / cycles_per_us / obs.calls : 0);
+    cJSON_AddNumberToObject(observer, "max_us", obs.max_cycles / cycles_per_us);
     cJSON_AddNumberToObject(root, "reset_reason", esp_reset_reason());
     cJSON_AddNumberToObject(root, "uptime_ms", esp_timer_get_time() / 1000);
     cJSON_AddNumberToObject(root, "minimum_free_heap", esp_get_minimum_free_heap_size());
@@ -338,6 +443,8 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddBoolToObject(root, "quiet_output", s.quiet_output);
     cJSON_AddNumberToObject(root, "haptic_scale", s.haptic_scale);
     cJSON_AddBoolToObject(root, "speed_limited", s.speed_limited);
+    if (s.endstop_released_turns > 0)
+        cJSON_AddNumberToObject(root, "endstop_released_turns", s.endstop_released_turns);
     cJSON_AddBoolToObject(root, "haptic_paused", s.haptic_paused);
     cJSON_AddNumberToObject(root, "haptic_fade_start", haptic_fade_start);
     cJSON_AddNumberToObject(root, "haptic_speed_cutoff", haptic_speed_cutoff);
@@ -350,11 +457,15 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddBoolToObject(root, "fault_current_valid", s.fault_current_valid);
     cJSON_AddNumberToObject(root, "fault_current_trip_limit", s.fault_current_trip_limit);
     array(root, "fault_currents", s.fault_currents);
-    if (s.fault_current_valid) {
+    if (s.state == State::fault) {
+        cJSON_AddStringToObject(root, "fault_from", state_name(s.fault_from));
         cJSON* motion = cJSON_AddObjectToObject(root, "fault_motion");
         cJSON_AddNumberToObject(motion, "angle", s.fault_angle);
         cJSON_AddNumberToObject(motion, "velocity", s.fault_velocity);
         cJSON_AddNumberToObject(motion, "velocity_fast", s.fault_velocity_fast);
+        cJSON_AddNumberToObject(motion, "recent_speed", s.fault_detent_speed);
+        cJSON_AddNumberToObject(motion, "reversal_speed", s.fault_reversal_speed);
+        cJSON_AddNumberToObject(motion, "target", s.fault_target);
     }
 #if CONFIG_KNOB_CONSOLE_UART
     cJSON_AddStringToObject(root, "transport", "uart0");
@@ -386,9 +497,24 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddNumberToObject(diagnostic, "peak_current", s.diagnostic.peak_current);
     cJSON_AddNumberToObject(diagnostic, "muted_samples", s.diagnostic.muted_samples);
     cJSON_AddBoolToObject(diagnostic, "recovered", s.diagnostic.recovered);
+#if CONFIG_KNOB_CURRENT_TRACE
+    cJSON_AddBoolToObject(diagnostic, "current_trace_supported", true);
+    cJSON_AddBoolToObject(diagnostic, "travel_supported", true);
+    if (s.diagnostic.travel_handoff_us) {
+        cJSON_AddNumberToObject(diagnostic, "travel_handoff_us", s.diagnostic.travel_handoff_us);
+        const auto& tail = s.diagnostic.tail;
+        cJSON_AddNumberToObject(diagnostic, "tail_samples", tail.count);
+        cJSON_AddNumberToObject(diagnostic, "tail_span_rad", tail.high - tail.low);
+        cJSON_AddNumberToObject(diagnostic, "tail_peak_fast", tail.peak_fast);
+        cJSON_AddNumberToObject(diagnostic, "tail_rms_fast", tail.count ? std::sqrt(tail.sum_squared / tail.count) : 0);
+    }
+#endif
     if (r.diagnostic_count) {
         cJSON_AddNumberToObject(diagnostic, "offset", r.diagnostic_offset);
         cJSON* samples = cJSON_AddArrayToObject(diagnostic, "samples");
+#if CONFIG_KNOB_CURRENT_TRACE
+        cJSON* traces = cJSON_AddArrayToObject(diagnostic, "current_trace");
+#endif
         for (int i = 0; i < r.diagnostic_count; ++i) {
             const auto& v = r.diagnostic_samples[i];
             const double row[] = {double(v.elapsed_us), v.angle, v.velocity, v.target, v.iq, v.id,
@@ -402,6 +528,16 @@ cJSON* encode_reply(int id, const Reply& r) {
                     cJSON_AddItemToArray(sample, cJSON_CreateNumber(value));
             }
             cJSON_AddItemToArray(samples, sample);
+#if CONFIG_KNOB_CURRENT_TRACE
+            const auto& t = v.trace;
+            const double trace[] = {double(t.sample_us), double(t.latch), double(t.skew_us), t.electrical, t.bus,
+                double(t.compare[0][0]), double(t.compare[0][1]), double(t.compare[0][2]),
+                double(t.compare[1][0]), double(t.compare[1][1]), double(t.compare[1][2]),
+                double(t.compare[2][0]), double(t.compare[2][1]), double(t.compare[2][2]),
+                t.id, t.iq, t.resistance, double(t.observer_result), double(t.used),
+                t.observer_cycles / cycles_per_us};
+            cJSON_AddItemToArray(traces, cJSON_CreateDoubleArray(trace, std::size(trace)));
+#endif
         }
     }
 #endif
@@ -499,6 +635,12 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddNumberToObject(report, "elapsed_s", s.calibration_report.elapsed_s);
     cJSON_AddNumberToObject(report, "zero_forward", s.calibration_report.zero_forward);
     cJSON_AddNumberToObject(report, "zero_reverse", s.calibration_report.zero_reverse);
+    cJSON_AddNumberToObject(report, "observed_angle", s.calibration_report.observed_angle);
+    cJSON_AddNumberToObject(report, "observed_command", s.calibration_report.observed_command);
+    cJSON_AddNumberToObject(report, "mechanical_range", s.calibration_report.mechanical_range);
+    cJSON_AddNumberToObject(report, "mechanical_range_limit", CalibrationSequence::maximum_mechanical_range);
+    cJSON_AddItemToObject(report, "verification_errors", cJSON_CreateFloatArray(
+        s.calibration_report.verification_errors.data(), s.calibration_report.verification_samples));
     cJSON_AddNumberToObject(report, "observed_d", s.calibration_report.observed_d);
     cJSON_AddNumberToObject(report, "observed_q", s.calibration_report.observed_q);
     cJSON_AddNumberToObject(report, "tracking_error", s.calibration_report.tracking_error);
@@ -507,6 +649,8 @@ cJSON* encode_reply(int id, const Reply& r) {
     for (unsigned phase = 0; phase < 3; ++phase) {
         const char* key = phase == 0 ? "phase_a_response" : phase == 1 ? "phase_b_response" : "phase_c_response";
         array(report, key, s.calibration_report.phase_response[phase]);
+        const char* reverse_key = phase == 0 ? "phase_a_reverse" : phase == 1 ? "phase_b_reverse" : "phase_c_reverse";
+        array(report, reverse_key, s.calibration_report.reverse_phase_response[phase]);
     }
     array(root, "offset_noise_a", s.offset_noise_a);
     array(root, "offset_sem_a", s.offset_sem_a);

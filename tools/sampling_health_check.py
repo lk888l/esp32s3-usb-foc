@@ -125,6 +125,7 @@ def run_check(args):
                 restore_needed = True  # A timeout may still have applied configure.
                 report["configured"] = request("configure", {**original, "mode": args.mode})
                 check(report["configured"])
+                require(report["configured"]["config"]["mode"] == args.mode, "Mode change was not applied")
             enabled_at = time.monotonic()
             report["enabled"] = request("enable")
             check(report["enabled"])
@@ -219,7 +220,8 @@ def main():
     parser.add_argument("--port", default="COM7")
     parser.add_argument("--seconds", type=float, default=60)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", type=int, choices=range(4), help="Optional RAM-only mode override; default preserves current mode")
+    parser.add_argument("--mode", type=int, choices=range(17),
+                        help="RAM-only mode override, e.g. 8 for clicks or 16 for frictionless. Omit to keep current mode.")
     parser.add_argument("--pulse-interval", type=float, default=.4, help="Seconds between firmware-bounded pulses; 0 disables")
     parser.add_argument("--max-reject-ratio", type=float, default=.01)
     parser.add_argument("--min-control-hz", type=float,
