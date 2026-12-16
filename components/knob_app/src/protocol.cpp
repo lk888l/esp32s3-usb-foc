@@ -2,6 +2,8 @@
 #include "board.hpp"
 #include "encoder_config.hpp"
 #include "settings_identity.hpp"
+#include "cogging_settings.hpp"
+#include "cogging_json.hpp"
 #include "reference_modes.hpp"
 #include "reference_json.hpp"
 #include "usb_device.hpp"
@@ -86,6 +88,7 @@ const char* decode_request(const char* line, Request& r) {
     if (!cJSON_IsString(op)) return fail("invalid_op");
     struct NamedOp { const char* name; Op op; };
     constexpr NamedOp names[] = {{"status", Op::status}, {"configure", Op::configure}, {"calibrate", Op::calibrate},
+        {"calibrate_cogging", Op::calibrate_cogging}, {"cogging_read", Op::cogging_read},
         {"observer", Op::observer},
         {"enable", Op::enable}, {"disable", Op::disable}, {"clear", Op::clear}, {"zero", Op::zero}, {"pulse", Op::pulse}, {"save", Op::save},
         {"wheel_enable", Op::wheel_enable}, {"wheel_disable", Op::wheel_disable},
@@ -98,6 +101,12 @@ const char* decode_request(const char* line, Request& r) {
     bool found = false;
     for (auto n : names) if (!std::strcmp(op->valuestring, n.name)) { r.op = n.op; found = true; }
     if (!found) return fail("unknown_op");
+    if (r.op == Op::cogging_read) {
+        const auto* offset = cJSON_GetObjectItemCaseSensitive(root, "offset");
+        if (!cJSON_IsNumber(offset) || !(offset->valuedouble >= 0 && offset->valuedouble < cogging_points) ||
+            offset->valueint != offset->valuedouble) return fail("cogging_offset");
+        r.cogging_offset = offset->valueint;
+    }
     if (r.op == Op::observer) {
         const auto* mode = cJSON_GetObjectItemCaseSensitive(root, "mode");
         if (!cJSON_IsString(mode)) return fail("observer_mode");
@@ -161,17 +170,24 @@ const char* decode_request(const char* line, Request& r) {
             (std::strcmp(axis->valuestring, "d") && std::strcmp(axis->valuestring, "q"))))
             return fail("diagnostic_axis");
         const bool d_axis = axis && !std::strcmp(axis->valuestring, "d");
+        const auto* profile = cJSON_GetObjectItemCaseSensitive(root, "profile");
+        const bool flick = cJSON_IsString(profile) && !std::strcmp(profile->valuestring, "flick");
+        const bool fast_flick = cJSON_IsString(profile) && !std::strcmp(profile->valuestring, "high_speed_flick");
         const char* keys[] = {"mode", "velocity", "current", "drive_ms", "observe_ms"};
-        double values[5]{};
+        double values[5]{0, 0, .10, 600, 10000};
         for (int i = 0; i < 5; ++i) {
             const auto* item = cJSON_GetObjectItemCaseSensitive(root, keys[i]);
             // Positive d injection needs no velocity stimulus or haptic mode.
             if (d_axis && !item && i < 2) continue;
+            if (fast_flick && !item && i >= 2) continue;
             if (!cJSON_IsNumber(item) || !std::isfinite(item->valuedouble)) return fail("diagnostic_fields_required");
             values[i] = item->valuedouble;
         }
         if (values[0] < 0 || values[0] >= mode_count || std::floor(values[0]) != values[0] ||
-            (d_axis ? values[1] != 0 : std::abs(values[1]) < 1 || std::abs(values[1]) > 60) ||
+            (d_axis ? values[1] != 0 : std::abs(values[1]) < (flick ? .3 : fast_flick ? 10. : 1.) ||
+                std::abs(values[1]) > (fast_flick ? FlywheelEnvelope::maximum_speed : 60)) ||
+            (fast_flick && (d_axis || values[0] != static_cast<int>(Mode::frictionless) ||
+                values[2] > .12 || values[3] < 250 || values[3] > 1200)) ||
             values[2] < (d_axis ? .05 : .02) || values[2] > (d_axis ? 3 : .25) ||
             values[3] < 50 || values[3] > (d_axis ? 30000 : 3000) ||
             values[4] < (d_axis ? 100 : 500) || values[4] > (d_axis ? 1000 : 10000))
@@ -179,12 +195,22 @@ const char* decode_request(const char* line, Request& r) {
         r.diagnostic = {static_cast<Mode>(static_cast<int>(values[0])), static_cast<float>(values[1]),
             static_cast<float>(values[2]), static_cast<int>(values[3] * 1000), static_cast<int>(values[4] * 1000),
             d_axis ? DiagnosticAxis::d : DiagnosticAxis::q};
-        if (const auto* profile = cJSON_GetObjectItemCaseSensitive(root, "profile")) {
+        if (profile) {
 #if CONFIG_KNOB_CURRENT_TRACE
             if (!cJSON_IsString(profile)) return fail("diagnostic_profile");
             if (!std::strcmp(profile->valuestring, "step")) r.diagnostic.profile = DiagnosticProfile::step;
             else if (!std::strcmp(profile->valuestring, "release")) r.diagnostic.profile = DiagnosticProfile::release;
-            else if (!std::strcmp(profile->valuestring, "travel")) {
+            else if (flick) r.diagnostic.profile = DiagnosticProfile::flick;
+            else if (fast_flick) r.diagnostic.profile = DiagnosticProfile::high_speed_flick;
+            else if (!std::strcmp(profile->valuestring, "compensated"))
+                r.diagnostic.profile = DiagnosticProfile::compensated;
+            else if (!std::strcmp(profile->valuestring, "touch")) {
+                const auto* speed = cJSON_GetObjectItemCaseSensitive(root, "touch_velocity");
+                if (!cJSON_IsNumber(speed) || !(std::abs(speed->valuedouble) <= 12))
+                    return fail("diagnostic_range");
+                r.diagnostic.profile = DiagnosticProfile::touch;
+                r.diagnostic.touch_velocity = static_cast<float>(speed->valuedouble);
+            } else if (!std::strcmp(profile->valuestring, "travel")) {
                 const auto* travel = cJSON_GetObjectItemCaseSensitive(root, "travel_rad");
                 if (!cJSON_IsNumber(travel) || !(travel->valuedouble >= .005 && travel->valuedouble <= 1.2))
                     return fail("diagnostic_range");
@@ -226,6 +252,10 @@ const char* decode_request(const char* line, Request& r) {
             else r.config.mode = static_cast<Mode>(item->valueint);
         }
         if (const char* error = validate(r.config)) return fail(error);
+        if (const auto* cogging = cJSON_GetObjectItemCaseSensitive(c, "cogging")) {
+            if (const auto* error = decode_cogging_config(cogging, r.cogging_config)) return fail(error);
+            r.cogging_update = true;
+        }
         const auto* frictionless = cJSON_GetObjectItemCaseSensitive(c, "frictionless");
         if (frictionless) {
             if (!cJSON_IsObject(frictionless)) return fail("frictionless_config_required");
@@ -253,7 +283,7 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddNumberToObject(root, "protocol", 1);
     cJSON_AddNumberToObject(root, "control_stack_free", s.control_stack_free);
     cJSON_AddNumberToObject(root, "console_stack_free", uxTaskGetStackHighWaterMark(nullptr));
-    cJSON_AddStringToObject(root, "firmware", "dma-v31-capture");
+    cJSON_AddStringToObject(root, "firmware", "dma-v34-high-speed-flywheel");
     cJSON* wheel = cJSON_AddObjectToObject(root, "usb_wheel");
     const auto wheel_state = usb::wheel_status();
     cJSON_AddBoolToObject(wheel, "supported", true);
@@ -279,7 +309,7 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddNumberToObject(root, "reference_current_limit", reference_current_limit);
     cJSON_AddStringToObject(root, "reference_haptic_model", "esp32_detent_v2");
     if (r.reference_defaults) {
-        cJSON* defaults = encode_reference_modes(default_reference_modes());
+        cJSON* defaults = compact_reference_modes(default_reference_modes());
         if (!defaults) { cJSON_Delete(root); return nullptr; }
         cJSON_AddItemToObject(root, "reference_defaults", defaults);
     }
@@ -296,7 +326,29 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddNumberToObject(hold, "reference", s.frictionless_reference);
     cJSON_AddNumberToObject(hold, "correction", s.frictionless_correction);
     cJSON_AddNumberToObject(hold, "feedforward", s.frictionless_feedforward);
-    cJSON_AddBoolToObject(hold, "angle_compensation", false);
+    cJSON_AddBoolToObject(hold, "angle_compensation", s.config.mode == Mode::frictionless && s.cogging_active);
+    const auto flywheel = s.cogging_config.for_mode(Mode::frictionless);
+    cJSON_AddNumberToObject(hold, "cogging_gain", s.cogging_valid ? flywheel.gain * flywheel.enabled : 0);
+    cJSON_AddNumberToObject(hold, "map_weight", s.frictionless_map_weight);
+    cJSON_AddNumberToObject(hold, "feedback_weight", s.frictionless_feedback_weight);
+    cJSON_AddBoolToObject(hold, "unloading", s.frictionless_unloading);
+    const bool fast_wheel = s.flywheel_supported && s.config.mode == Mode::frictionless;
+    const float max_hold = !s.flywheel_supported ? haptic_fade_start : !s.bus_voltage_valid ? 0 :
+        fast_wheel && s.state == State::active ? s.flywheel.max_hold_speed :
+        FlywheelEnvelope::capacity(s.effective_voltage_limit);
+    const auto reason = fast_wheel && s.state == State::active ? s.flywheel.reason :
+        s.flywheel_supported && max_hold < FlywheelEnvelope::maximum_speed ? FlywheelLimit::voltage :
+        FlywheelLimit::none;
+    cJSON_AddNumberToObject(hold, "max_hold_speed", max_hold);
+    cJSON_AddNumberToObject(hold, "voltage_margin", s.effective_voltage_limit - std::hypot(s.voltage_d, s.voltage_q));
+    cJSON_AddStringToObject(hold, "limit_reason", reason == FlywheelLimit::speed ? "speed" :
+        reason == FlywheelLimit::voltage ? "voltage" : reason == FlywheelLimit::current ? "current" :
+        reason == FlywheelLimit::observer ? "observer" : "none");
+    cJSON_AddBoolToObject(hold, "coasting", fast_wheel && s.flywheel.coasting);
+    if (!encode_cogging_status(root, s.cogging_valid, s.cogging_active, s.cogging_current, s.cogging_quality,
+                               s.cogging_report, r.cogging_table, r.cogging_offset)) {
+        cJSON_Delete(root); return nullptr;
+    }
     cJSON_AddStringToObject(root, "pwm_profile", pwm_profile_name);
     const auto* app = esp_app_get_description();
     char app_sha256[65]{};
@@ -446,11 +498,11 @@ cJSON* encode_reply(int id, const Reply& r) {
     if (s.endstop_released_turns > 0)
         cJSON_AddNumberToObject(root, "endstop_released_turns", s.endstop_released_turns);
     cJSON_AddBoolToObject(root, "haptic_paused", s.haptic_paused);
-    cJSON_AddNumberToObject(root, "haptic_fade_start", haptic_fade_start);
-    cJSON_AddNumberToObject(root, "haptic_speed_cutoff", haptic_speed_cutoff);
-    cJSON_AddNumberToObject(root, "haptic_resume_speed", haptic_resume_speed);
-    cJSON_AddNumberToObject(root, "haptic_resume_hold_ms", haptic_resume_hold_s * 1000);
-    cJSON_AddNumberToObject(root, "haptic_fade_in_ms", haptic_fade_in_s * 1000);
+    cJSON_AddNumberToObject(root, "haptic_fade_start", fast_wheel ? max_hold : haptic_fade_start);
+    cJSON_AddNumberToObject(root, "haptic_speed_cutoff", fast_wheel ? max_hold + FlywheelEnvelope::fade_band : haptic_speed_cutoff);
+    cJSON_AddNumberToObject(root, "haptic_resume_speed", fast_wheel ? max_hold : haptic_resume_speed);
+    cJSON_AddNumberToObject(root, "haptic_resume_hold_ms", (fast_wheel ? FlywheelEnvelope::resume_s : haptic_resume_hold_s) * 1000);
+    cJSON_AddNumberToObject(root, "haptic_fade_in_ms", (fast_wheel ? FlywheelEnvelope::fade_in_s : haptic_fade_in_s) * 1000);
     cJSON_AddNumberToObject(root, "detent_assist_fade_start", detent_assist_fade_start);
     cJSON_AddNumberToObject(root, "detent_assist_cutoff", detent_assist_cutoff);
     cJSON_AddNumberToObject(root, "elastic_min_damping", elastic_min_damping);
@@ -499,6 +551,22 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddBoolToObject(diagnostic, "recovered", s.diagnostic.recovered);
 #if CONFIG_KNOB_CURRENT_TRACE
     cJSON_AddBoolToObject(diagnostic, "current_trace_supported", true);
+    cJSON_AddBoolToObject(diagnostic, "high_speed_flick_supported", s.flywheel_supported);
+    cJSON_AddNumberToObject(diagnostic, "tracking_samples", s.diagnostic.tracking_samples);
+    cJSON_AddNumberToObject(diagnostic, "saturated_samples", s.diagnostic.saturated_samples);
+    cJSON_AddNumberToObject(diagnostic, "limited_samples", s.diagnostic.limited_samples);
+    cJSON_AddBoolToObject(diagnostic, "lost_hold", s.diagnostic.lost_hold);
+    if (s.diagnostic.min_bus_us >= 0) {
+        cJSON_AddNumberToObject(diagnostic, "min_bus_voltage", s.diagnostic.min_bus_voltage);
+        cJSON_AddNumberToObject(diagnostic, "min_bus_us", s.diagnostic.min_bus_us);
+        cJSON_AddNumberToObject(diagnostic, "min_hold_speed", s.diagnostic.min_hold_speed);
+    }
+    if (s.diagnostic.tracking_samples) {
+        const float n = s.diagnostic.tracking_samples;
+        const float mean_error = s.diagnostic.speed_sum / n;
+        cJSON_AddNumberToObject(diagnostic, "tracking_speed_std",
+            std::sqrt(std::max(0.f, s.diagnostic.squared_error / n - mean_error * mean_error)));
+    }
     cJSON_AddBoolToObject(diagnostic, "travel_supported", true);
     if (s.diagnostic.travel_handoff_us) {
         cJSON_AddNumberToObject(diagnostic, "travel_handoff_us", s.diagnostic.travel_handoff_us);
@@ -609,9 +677,10 @@ cJSON* encode_reply(int id, const Reply& r) {
     cJSON_AddNumberToObject(root, "sample_start_tick", s.sample_start_tick); cJSON_AddNumberToObject(root, "sample_end_tick", s.sample_end_tick);
     array(root, "currents", s.currents); array(root, "sense_volts", s.volts); array(root, "offsets", s.offsets); array(root, "duty", s.duty);
     cJSON* config = cJSON_AddObjectToObject(root, "config");
-    cJSON* references = encode_reference_modes(s.reference_modes);
+    cJSON* references = compact_reference_modes(s.reference_modes);
     if (!config || !references) { cJSON_Delete(references); cJSON_Delete(root); return nullptr; }
     cJSON_AddItemToObject(config, "reference_modes", references);
+    if (!encode_cogging_config(config, s.cogging_config)) { cJSON_Delete(root); return nullptr; }
     for (auto f : fields) cJSON_AddNumberToObject(config, f.name, s.config.*(f.member));
     cJSON* frictionless = cJSON_AddObjectToObject(config, "frictionless");
     for (auto f : frictionless_fields) cJSON_AddNumberToObject(frictionless, f.name, s.frictionless_config.*(f.member));
@@ -657,7 +726,12 @@ cJSON* encode_reply(int id, const Reply& r) {
     array(root, "offset_drift_a", s.offset_drift_a);
     return root;
 }
-bool load_settings(Config& c, Calibration& cal, CalibrationQuality& quality, FrictionlessConfig& frictionless, ReferenceModeBank& reference_modes) {
+bool load_settings(Snapshot& state, CoggingTable& table) {
+    auto& c = state.config;
+    auto& cal = state.calibration;
+    auto& quality = state.calibration_quality;
+    auto& frictionless = state.frictionless_config;
+    auto& reference_modes = state.reference_modes;
     nvs_handle_t handle;
     if (nvs_open("smartknob", NVS_READONLY, &handle) != ESP_OK) return false;
     Stored data{}; size_t length = sizeof(data);
@@ -670,6 +744,9 @@ bool load_settings(Config& c, Calibration& cal, CalibrationQuality& quality, Fri
     const auto reference_error = nvs_get_blob(handle, "reference_v2", &saved_references, &reference_length);
     StoredReferenceModesV1 legacy_references{}; size_t legacy_reference_length = sizeof(legacy_references);
     const auto legacy_reference_error = nvs_get_blob(handle, "reference_v1", &legacy_references, &legacy_reference_length);
+    SavedCogging cogging{};
+    size_t cogging_length = sizeof(cogging);
+    const auto cogging_error = nvs_get_blob(handle, "cogging_v1", &cogging, &cogging_length);
     nvs_close(handle);
     if (err != ESP_OK || length != sizeof(data) ||
         data.crc != esp_crc32_le(0, reinterpret_cast<const uint8_t*>(&data), offsetof(Stored, crc))) return false;
@@ -680,6 +757,19 @@ bool load_settings(Config& c, Calibration& cal, CalibrationQuality& quality, Fri
         saved_quality.crc == esp_crc32_le(0, reinterpret_cast<const uint8_t*>(&saved_quality), offsetof(StoredQuality, crc)) &&
         quality_matches(saved_quality.record, cal, encoder_config::calibration_id, c.sense_gain))
         quality = saved_quality.record.quality;
+    state.cogging_valid = false;
+    state.cogging_quality = {};
+    state.cogging_config = {};
+    if (cogging_error == ESP_OK && cogging_length == sizeof(cogging) &&
+        cogging.crc == esp_crc32_le(0, reinterpret_cast<const uint8_t*>(&cogging), offsetof(SavedCogging, crc)) &&
+        cogging.matches(cal, encoder_config::calibration_id, c.sense_gain, quality.method == calibration_quality_method)) {
+        state.cogging_config = cogging.config();
+        if (cogging.valid) {
+            state.cogging_valid = true;
+            state.cogging_quality = cogging.quality;
+            table = cogging.table;
+        }
+    }
     frictionless = {};
     if (frictionless_error == ESP_OK && frictionless_length == sizeof(saved_frictionless) &&
         saved_frictionless.version == 1 && !validate_frictionless(saved_frictionless.config) &&
@@ -700,7 +790,12 @@ bool load_settings(Config& c, Calibration& cal, CalibrationQuality& quality, Fri
         migrate_reference_modes(legacy_references.modes, reference_modes);
     return true;
 }
-bool save_settings(const Config& c, const Calibration& cal, const CalibrationQuality& quality, const FrictionlessConfig& frictionless, const ReferenceModeBank& reference_modes) {
+bool save_settings(const Snapshot& state, const CoggingTable& table) {
+    const auto& c = state.config;
+    const auto& cal = state.calibration;
+    const auto& quality = state.calibration_quality;
+    const auto& frictionless = state.frictionless_config;
+    const auto& reference_modes = state.reference_modes;
     if (validate(c) || validate_frictionless(frictionless) || !valid_reference_modes(reference_modes) ||
         (cal.valid && !valid_calibration(cal))) return false;
     StoredQuality saved_quality{};
@@ -710,6 +805,26 @@ bool save_settings(const Config& c, const Calibration& cal, const CalibrationQua
     saved_quality.record.quality = quality;
     if (quality.method != 0 && !quality_matches(saved_quality.record, cal, encoder_config::calibration_id, c.sense_gain)) return false;
     saved_quality.crc = esp_crc32_le(0, reinterpret_cast<const uint8_t*>(&saved_quality), offsetof(StoredQuality, crc));
+    const auto& cfg = state.cogging_config;
+    SavedCogging cogging{};
+    cogging.encoder_id = encoder_config::calibration_id;
+    cogging.sense_gain = c.sense_gain;
+    cogging.direction = cal.direction;
+    cogging.pole_pairs = cal.pole_pairs;
+    cogging.electrical_zero = cal.electrical_zero;
+    cogging.valid = state.cogging_valid;
+    cogging.enabled = cfg.enabled;
+    cogging.static_enabled = cfg.static_enabled;
+    cogging.mode_mask = cfg.mode_mask;
+    cogging.gain = cfg.gain;
+    cogging.current_limit = cfg.current_limit;
+    if (state.cogging_valid) {
+        cogging.table = table;
+        cogging.quality = state.cogging_quality;
+    }
+    if (!cogging.matches(cal, encoder_config::calibration_id, c.sense_gain,
+                          quality.method == calibration_quality_method)) return false;
+    cogging.crc = esp_crc32_le(0, reinterpret_cast<const uint8_t*>(&cogging), offsetof(SavedCogging, crc));
     nvs_handle_t handle;
     if (nvs_open("smartknob", NVS_READWRITE, &handle) != ESP_OK) return false;
     Stored data{}; data.version = encoder_settings_version(encoder_config::calibration_id);
@@ -726,7 +841,8 @@ bool save_settings(const Config& c, const Calibration& cal, const CalibrationQua
     const bool ok = nvs_set_blob(handle, "reference_v2", &saved_references, sizeof(saved_references)) == ESP_OK &&
         nvs_set_blob(handle, "frictionless_v1", &saved_frictionless, sizeof(saved_frictionless)) == ESP_OK &&
         nvs_set_blob(handle, "cal_quality", &saved_quality, sizeof(saved_quality)) == ESP_OK &&
-        nvs_set_blob(handle, "settings_v1", &data, sizeof(data)) == ESP_OK && nvs_commit(handle) == ESP_OK;
+        nvs_set_blob(handle, "settings_v1", &data, sizeof(data)) == ESP_OK &&
+        nvs_set_blob(handle, "cogging_v1", &cogging, sizeof(cogging)) == ESP_OK && nvs_commit(handle) == ESP_OK;
     nvs_close(handle); return ok;
 }
 }

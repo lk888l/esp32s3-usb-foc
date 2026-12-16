@@ -668,14 +668,25 @@ struct Plant {
     double a = 0, b = 0;
     double r = 9.45, l = .0013;
     double theta = 0, omega = 0;
-    void advance(CarrierCompare c) {
+    void advance(CarrierCompare c, double dt = .000050) {
         const double va = (double(c.b) + c.c - 2 * c.a) * bus / 6000;
         const double vb = (double(c.c) - c.b) * bus / (2000 * std::sqrt(3.));
-        const double decay = std::exp(-.000050 * r / l);
+        const double decay = std::exp(-dt * r / l);
         const double e = CurrentObserver::flux * omega;
-        a = a * decay + (va + e * std::sin(theta)) * (1 - decay) / r;
-        b = b * decay + (vb - e * std::cos(theta)) * (1 - decay) / r;
-        theta = std::remainder(theta + omega * .000050, double(tau));
+        // Integrate a rotating EMF in 10 subintervals per carrier. The
+        // independent plant does not share the EKF's angle approximation.
+        const double sub = std::exp(-dt * .1 * r / l);
+        if (omega != 0) {
+            for (int n = 0; n < 10; ++n) {
+                const double t = theta + (.5 + n) * omega * dt * .1;
+                a = a * sub + (va + e * std::sin(t)) * (1 - sub) / r;
+                b = b * sub + (vb - e * std::cos(t)) * (1 - sub) / r;
+            }
+        } else {
+            a = a * decay + va * (1 - decay) / r;
+            b = b * decay + vb * (1 - decay) / r;
+        }
+        theta = std::remainder(theta + omega * dt, double(tau));
     }
     double phase(int p) const {
         return a * std::cos(p * tau / 3) + b * std::sin(p * tau / 3);
@@ -685,7 +696,7 @@ struct Plant {
                 float(b * std::cos(theta) - a * std::sin(theta))};
     }
 };
-void dynamic_test(double speed) {
+void dynamic_test(double speed, bool flywheel = false, unsigned skew_us = 50) {
     CurrentObserver obs;
     Plant plant;
     plant.omega = speed;
@@ -700,21 +711,25 @@ void dynamic_test(double speed) {
     for (unsigned n = 0; n < 12000; ++n) {
         auto f = still(n);
         f.omega_e = float(speed);
+        // Keep the first reading on the same 200 us grid. Vary the
+        // second reading across the entire allowed ADC skew range.
+        f.skew_us = skew_us;
+        f.midpoint_us = 200 * n + skew_us / 2;
         f.before = (n % 19 < 10) ? CarrierCompare{2000,1780,1610} : CarrierCompare{1570,2000,1810};
         f.pair = n % 6 < 3 ? CarrierCompare{1450,1950,2000} : CarrierCompare{2000,1750,1430};
         f.tail = n % 11 < 5 ? f.pair : f.before;
-        plant.advance(pair);
+        plant.advance(pair, (100 - skew_us) * 1e-6);
         plant.advance(tail);
         plant.advance(f.before);
-        f.rotor = park_frame(float(plant.theta + .000025 * speed));
+        f.rotor = park_frame(float(plant.theta + (skew_us / 2) * 1e-6 * speed));
         f.phase[0] = n % 3;
         f.phase[1] = (n + 1) % 3;
         for (int s = 0; s < 2; ++s) {
-            if (s == 1) plant.advance(f.pair);
+            if (s == 1) plant.advance(f.pair, skew_us * 1e-6);
             f.amps[s] = float(plant.phase(f.phase[s])) + noise(gen) * sigma[f.phase[s]];
         }
         pair = f.pair; tail = f.tail;
-        auto y = obs.step(f);
+        auto y = obs.step(f, flywheel);
         if (n == 0) continue;
         assert(y.valid());
         assert(y.resistance >= CurrentObserver::min_resistance && y.resistance <= CurrentObserver::max_resistance);
@@ -737,8 +752,8 @@ void dynamic_test(double speed) {
         last_r = y.resistance;
         ++count;
     }
-    std::printf("speed %.0f rad/s electrical: raw %.2f mA, EKF %.2f mA RMS, R %.3f ohm\n",
-        speed, 1000*std::sqrt(raw/count), 1000*std::sqrt(estimated/count), last_r);
+    std::printf("speed %.0f rad/s electrical, skew %u us: raw %.2f mA, EKF %.2f mA RMS, R %.3f ohm\n",
+        speed, skew_us, 1000*std::sqrt(raw/count), 1000*std::sqrt(estimated/count), last_r);
     assert(estimated < .2 * raw);
     if (speed == 0) assert(std::abs(last_r - plant.r) < .35);
     else assert(last_r == CurrentObserver::nominal_resistance);
@@ -836,6 +851,21 @@ int main() {
     dynamic_test(0);
     dynamic_test(120);
     dynamic_test(-120);
+    for (float sign : {-1.f, 1.f}) {
+        for (float speed : {420.f, 600.f, 700.f, 770.f, 840.f})
+            for (unsigned skew : {45u, 50u, 55u}) dynamic_test(sign * speed, true, skew);
+        auto f = still(0);
+        CurrentObserver obs;
+        f.omega_e = sign * 600.01f;
+        assert(obs.step(f).result == ObserverResult::invalid);
+        f.omega_e = sign * 840.01f;
+        assert(obs.step(f, true).result == ObserverResult::invalid);
+        WindingFeedforward winding;
+        for (int i = 0; i < 2000; ++i) winding.back_emf(700 * sign, .0002f, true);
+        assert(std::abs(winding.back_emf(700 * sign, .0002f, true) - sign * 4.28f) < .001f);
+        assert(std::abs(winding.back_emf(0, .0002f, true)) < .6f);
+        assert(winding.back_emf(-700 * sign, .0002f, true) * sign < -3);
+    }
     for (bool scheduled : {false, true}) {
         const auto baseline = closed_loop(false, false, scheduled);
         const auto filtered = closed_loop(true, false, scheduled);

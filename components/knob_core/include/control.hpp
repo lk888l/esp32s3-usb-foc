@@ -114,6 +114,7 @@ class Pi {
 public:
     KNOB_IRAM float step(float error, float dt, float kp, float ki, float limit, float feedforward = 0);
     KNOB_IRAM void unwind(float signed_voltage);
+    KNOB_IRAM void transfer(float difference, float limit);
     void reset() { integral_ = 0; }
 private:
     float integral_ = 0;
@@ -121,10 +122,13 @@ private:
 class CurrentLoop {
 public:
     KNOB_IRAM Dq step(Dq error, float dt, float kp, float ki, float voltage_limit, Dq feedforward = {});
-    void reset() { d_.reset(); q_.reset(); }
+    void reset() { d_.reset(); q_.reset(); last_emf_ = 0; have_emf_ = false; }
+    KNOB_IRAM void track_emf(float voltage, float limit, bool flywheel);
     KNOB_IRAM void unwind_emf(float signed_voltage) { q_.unwind(signed_voltage); }
 private:
     Pi d_, q_;
+    float last_emf_ = 0;
+    bool have_emf_ = false, flywheel_ = false;
 };
 // Quiet only an exact zero control intent at rest, never a small-current band.
 // Moving zero-current operation still needs PI to cancel back-EMF.
@@ -251,6 +255,7 @@ class Haptics {
 public:
     void reset(float angle, int position = 0) {
         center_ = angle; origin_ = angle; position_ = position; capture_.reset();
+        spring_reversal_ = 0;
     }
     // Tuning retains the center; same-mode geometry retains the logical count.
     void reconfigure(const Config& previous, const Config& next, float angle);
@@ -262,7 +267,7 @@ public:
     float sub_position(const Config& config, float angle) const { return (angle - center_) / config.width; }
 private:
     DetentCapture capture_;
-    float center_ = 0, origin_ = 0;
+    float center_ = 0, origin_ = 0, spring_reversal_ = 0;
     int position_ = 0;
 };
 // A bounded handover only after a configuration change. Ordinary detents and
@@ -271,7 +276,7 @@ class HapticTransition {
 public:
     void reset() { *this = {}; }
     void begin() { start_ = output_; remaining_ = .020f; }
-    KNOB_IRAM float step(float requested, float limit, float dt);
+    KNOB_IRAM float step(float requested, float limit, float dt, bool keep_previous = true);
     bool active() const { return remaining_ > 0; }
 private:
     float output_ = 0, start_ = 0, remaining_ = 0;

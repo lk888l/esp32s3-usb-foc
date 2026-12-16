@@ -1,4 +1,6 @@
 #include "frictionless.hpp"
+#include "cogging.hpp"
+#include "diagnostics.hpp"
 #include <cassert>
 #include <cmath>
 #include <iostream>
@@ -162,8 +164,10 @@ static void closed_loop_loss_residual() {
     // is not a physical calibration: choose an intentionally wrong nominal
     // loss, add angle-periodic load, and require PI to cancel the residual.
     FrictionlessConfig cfg;
-    cfg.friction = .026f;
-    for (int sign : {-1, 1}) {
+    // Exercise both under- and over-compensation after applying the
+    // calibrated unmapped loss factor.
+    for (float loss : {.026f, .037f}) for (int sign : {-1, 1}) {
+        cfg.friction = loss;
         Frictionless c;
         float velocity = sign * 8.0f, angle = 0;
         run(c, cfg, velocity, .8f, .8f, true);
@@ -183,7 +187,8 @@ static void closed_loop_loss_residual() {
             if (i >= 40000) { tail_sum += velocity; ++tail_count; }
         }
         assert(std::abs(tail_sum / tail_count - reference) < .03f);
-        assert(sign * c.correction() < -.003f);
+        if (loss > .03f) assert(sign * c.correction() < -.003f);
+        else assert(sign * c.correction() > .003f);
     }
 }
 
@@ -275,6 +280,22 @@ static void periodic_motion_does_not_retarget() {
             }
         }
     }
+    // Near 3 Hz a smaller sinusoid can sit close to its peak throughout
+    // the short-touch classifier's six blocks. Cover different start phases.
+    for (float amplitude : {1.25f, 1.6f, 2.f, 3.f}) {
+        for (float frequency : {3.f, 3.05f, 3.5f, 4.f, 6.f, 10.f, 20.f, 30.f}) {
+            for (int phase = 0; phase < 4; ++phase) {
+                Frictionless c;
+                run(c, cfg, 10, .5f, .8f, true);
+                run(c, cfg, 10, .3f);
+                for (int i = 0; i < 6000; ++i) {
+                    float sample = 10 + amplitude * std::sin(tau * frequency * i * dt + phase * pi / 2);
+                    c.step(cfg, sample, dt, .8f, false, 1);
+                    assert(c.phase() == FRICTIONLESS_HOLD_TRACK && c.reference() == 10);
+                }
+            }
+        }
+    }
 }
 
 static void adapted_correction_budget() {
@@ -312,7 +333,193 @@ static void adapted_correction_budget() {
     }
 }
 
+// Run the encoder and controller at different rates, including angle and
+// timestamp wrap. The velocity-only unit tests above do not see quantization.
+struct Rig {
+    Frictionless wheel;
+    FrictionlessConfig cfg;
+    AngleTracker encoder;
+    CoggingConfig map{true, true};
+    CoggingTable table;
+    CoggingCompensator ripple;
+    double angle = -.01;
+    int tick = 0;
+    static constexpr float code = tau / 16384;
+    float advance(float speed, float limit = .8f) {
+        angle += dt * speed;
+        if (!(tick % 2)) {
+            const float quantized = wrap(float(std::round(angle / code) * code));
+            assert(encoder.update(quantized, 2 * dt));
+            wheel.observe_angle(encoder.wrapped_angle(), 0xffff0000u + tick * 200u,
+                map.for_mode(Mode::frictionless).enabled ? table.lookup(quantized) : 0);
+        }
+        ++tick;
+        const auto current = wheel.step(cfg, encoder.haptic_velocity(), dt, limit, false,
+                                        ripple.weight(), ripple.residual());
+        const auto correction = ripple.step(map, table, Mode::frictionless, encoder.wrapped_angle(),
+            encoder.velocity(), dt, limit - std::abs(current), wheel.armed(), wheel.opposing_only());
+        assert(std::isfinite(current + correction) && std::abs(current + correction) <= limit + 1e-6f);
+        return current + correction;
+    }
+};
+
+static void touch_and_stop_timing() {
+    for (int sign : {-1, 1}) {
+        for (float slow : {.3f, .45f, .6f}) {
+            Rig rig;
+            for (int i = 0; i < 2500; ++i) {
+                float current = rig.advance(sign * slow);
+                if (i > 100) assert(sign * current > 0 && rig.wheel.reference() == 0);
+            }
+        }
+        for (float goal : {3.f, 4.f, 6.f, 7.f}) {
+            Rig rig;
+            for (int i = 0; i < 2500; ++i) rig.advance(sign * 5);
+            for (int i = 0; i < 600; ++i) {
+                rig.advance(sign * goal);
+                if (i == 149) assert(rig.wheel.feedback_weight() <= .5f);
+            }
+            assert(std::abs(rig.wheel.reference() - goal * sign) < .1f);
+            // Shift the stop across one complete 4 ms sampling interval.
+            for (int offset = 0; offset < 20; ++offset) {
+                auto trial = rig;
+                for (int i = 0; i < offset; ++i) trial.advance(sign * goal);
+                for (int i = 0; i < 300; ++i) {
+                    const auto current = trial.advance(0);
+                    if (i >= 49) assert(current == 0 && trial.wheel.reference() == 0);
+                }
+            }
+        }
+        // A released tooth may move quickly even without a new input.
+        Rig rig;
+        rig.table.values.fill(-sign * 300);
+        for (int i = 0; i < 500; ++i) assert(rig.advance(0) == 0);
+        for (int i = 0; i < 400; ++i) {
+            auto iq = rig.advance(sign * 3);
+            assert(iq * sign <= 0 && rig.wheel.feedforward() == 0 && rig.wheel.reference() == 0);
+        }
+        for (int i = 0; i < 1500; ++i) {
+            auto iq = rig.advance(0);
+            if (i >= 49) assert(iq == 0 && !rig.wheel.armed());
+        }
+    }
+}
+
+static void feedback_loss_is_not_a_gesture() {
+    for (int sign : {-1, 1}) {
+        Rig rig;
+        for (int i = 0; i < 3000; ++i) rig.advance(sign * 10);
+        const auto ref = rig.wheel.reference();
+        assert(std::abs(ref - sign * 10) < .15f);
+        rig.wheel.missed_feedback();
+        for (int i = 0; i < 280; ++i) {
+            rig.advance(sign * 7);
+            assert(!rig.wheel.unloading() && rig.wheel.reference() == ref);
+        }
+        for (int i = 0; i < 2000; ++i) rig.advance(sign * 10);
+        assert(rig.wheel.reference() == ref);
+        rig.wheel.missed_feedback();
+        for (int i = 0; i < 50; ++i) rig.advance(0);
+        assert(!rig.wheel.armed() && !rig.ripple.active() && rig.wheel.reference() == 0);
+        for (int i = 0; i < 100; ++i) assert(rig.advance(-sign * 5) == 0);
+    }
+}
+
+static void real_motion_gates() {
+    for (int sign : {-1, 1}) {
+        Rig rig;
+        rig.table.values.fill(250);
+        for (int i = 0; i < 5000; ++i) {
+            rig.angle = ((i / 2) % 2) * Rig::code;
+            assert(rig.advance(0) == 0 && !rig.ripple.active());
+        }
+        for (int i = 0; i < 1500; ++i) {
+            rig.advance(sign * .35f);
+            if (i > 250) {
+                assert(rig.wheel.armed() && rig.ripple.active());
+                if (sign < 0 && i < 450) {
+                    assert(rig.wheel.opposing_only() && rig.wheel.feedforward() == 0);
+                } else if (i > 530 || sign > 0) {
+                    assert(rig.wheel.feedforward() * sign > 0);
+                }
+                assert(rig.wheel.reference() == 0);
+            }
+        }
+        for (int i = 0; i < 1500; ++i) rig.advance(sign * 5);
+        assert(rig.wheel.phase() == FRICTIONLESS_HOLD_TRACK);
+        assert(std::abs(rig.wheel.reference() - sign * 5) < .15f);
+        assert(std::abs(rig.wheel.feedforward() - sign * .0132f) < .00025f);
+        for (int i = 0; i < 150; ++i) rig.advance(sign * 7);
+        assert(rig.wheel.unloading() && rig.wheel.feedback_weight() < .5f);
+        for (int i = 0; i < 2500; ++i) rig.advance(sign * 7);
+        assert(std::abs(rig.wheel.reference() - sign * 7) < .15f);
+        for (int i = 0; i < 400; ++i) {
+            const float current = rig.advance(0);
+            if (i >= 49) {
+                assert(current == 0 && !rig.wheel.armed() && !rig.ripple.active());
+                assert(rig.wheel.reference() == 0);
+            }
+        }
+        for (int i = 0; i < 1500; ++i) rig.advance(-sign * 2);
+        assert(std::abs(rig.wheel.reference() + sign * 2) < .15f);
+        for (int i = 0; i < 50; ++i) rig.advance(sign * 2);
+        assert(rig.wheel.reference() == 0 && rig.wheel.feedforward() * sign >= 0);
+        rig.cfg.scale = 0;
+        for (int i = 0; i < 500; ++i) assert(rig.advance(sign * 2) == 0);
+    }
+}
+
+// The load is independent of the controller: signed drag plus four
+// mechanical harmonics, a delayed winding and a quantized encoder.
+static float spatial(float a) {
+    return .019f * std::sin(14 * a) + .014f * std::cos(12 * a) +
+           .008f * std::sin(36 * a + .3f) - .006f * std::cos(28 * a);
+}
+static void simulated_flick() {
+    for (const float goal : {2.f, -2.f, 5.f, -5.f, 10.f, -10.f}) {
+        for (float origin : {.05f, 1.4f, 3.3f, 6.2f}) {
+            Rig rig;
+            rig.angle = origin;
+            for (unsigned i = 0; i < cogging_points; ++i)
+                rig.table.values[i] = std::lround(spatial(i * tau / cogging_points) / cogging_unit);
+            DiagnosticPlan finger{Mode::frictionless, goal, .10f, 350000, 10000000,
+                                  DiagnosticAxis::q, DiagnosticProfile::flick};
+            float speed = 0, iq = 0, queued = 0, ref = 0;
+            double sum = 0, sum2 = 0;
+            int samples = 0;
+            bool acquired = false;
+            for (int i = 0; i < 51750; ++i) {
+                const float feel = rig.advance(speed);
+                const int us = i * 200;
+                const float command = diagnostic_flick(finger, us, rig.angle - origin,
+                    rig.encoder.haptic_velocity(), feel);
+                iq += .72f * (queued - iq);
+                queued = command;
+                const float loss = .013f * std::tanh(speed / .12f) + .00006f * speed;
+                speed += dt * 23000 * (iq - loss - spatial(rig.angle));
+                acquired |= rig.wheel.phase() == FRICTIONLESS_HOLD_ACQUIRE;
+                assert(rig.wheel.phase() != FRICTIONLESS_HOLD_OBSERVE);
+                if (us < finger.drive_us) continue;
+                const double measured = rig.encoder.velocity();
+                if (!samples) ref = rig.wheel.reference();
+                if (rig.wheel.phase() != FRICTIONLESS_HOLD_TRACK || rig.wheel.reference() != ref)
+                    std::cerr << "Lost hold, goal " << goal << ", origin " << origin << ", time " << us << "\n";
+                assert(rig.wheel.phase() == FRICTIONLESS_HOLD_TRACK && rig.wheel.reference() == ref);
+                assert(goal * measured > 0);
+                sum += measured; sum2 += measured * measured; ++samples;
+            }
+            const double average = sum / samples;
+            assert(acquired && std::abs(average - goal) < std::max(.4f, std::abs(goal) * .10f));
+            assert(std::sqrt(sum2 / samples - average * average) < .35);
+        }
+    }
+}
+
 int main() {
+    touch_and_stop_timing();
+    feedback_loss_is_not_a_gesture();
+    real_motion_gates();
+    simulated_flick();
     rest_and_motion_gate();
     observed_handover_and_periodic_disturbance();
     gesture_yield_and_recapture();
@@ -324,4 +531,5 @@ int main() {
     periodic_motion_does_not_retarget();
     adapted_correction_budget();
     std::cout << "PASS: frictionless rest, acquisition, immutable hold, yielding, reversal, budgets and invalid input.\n";
+    return 0;
 }

@@ -122,6 +122,17 @@ void Pi::unwind(float signed_voltage) {
     if (integral_ > 0 && signed_voltage > 0) integral_ -= std::min(integral_, signed_voltage);
     if (integral_ < 0 && signed_voltage < 0) integral_ -= std::max(integral_, signed_voltage);
 }
+void Pi::transfer(float difference, float limit) {
+    integral_ = std::clamp(integral_ + difference, -limit, limit);
+}
+void CurrentLoop::track_emf(float voltage, float limit, bool flywheel) {
+    // Switching policies must not add the new model voltage to the bias
+    // already learned by the q PI. Never mask a real change in velocity.
+    if (have_emf_ && flywheel != flywheel_) q_.transfer(last_emf_ - voltage, limit);
+    flywheel_ = flywheel;
+    have_emf_ = true;
+    last_emf_ = voltage;
+}
 Dq CurrentLoop::step(Dq error, float dt, float kp, float ki, float limit, Dq feedforward) {
     // Regulate flux first, then give torque the remaining voltage circle.
     // Each PI sees its actual available voltage, retaining anti-windup.
@@ -237,13 +248,17 @@ void Haptics::reconfigure(const Config& previous, const Config& next, float angl
     } else if (previous.strength != next.strength || previous.damping != next.damping ||
                previous.snap != next.snap || previous.endstop != next.endstop) {
         capture_.reset();
+        spring_reversal_ = 0;
     }
 }
-float HapticTransition::step(float requested, float limit, float dt) {
+float HapticTransition::step(float requested, float limit, float dt, bool keep_previous) {
     if (!std::isfinite(requested) || !std::isfinite(limit) || limit <= 0 ||
         !std::isfinite(dt) || dt <= 0 || dt > .002f) { reset(); return 0; }
     requested = std::clamp(requested, -limit, limit);
     if (remaining_ > 0) {
+        // A stop or reversal can coincide with live tuning. Retain the
+        // ramp for a new request, but never replay the previous torque.
+        if (!keep_previous) start_ = 0;
         remaining_ = std::max(0.0f, remaining_ - dt);
         const float mix = 1.0f - remaining_ / .020f;
         output_ = std::clamp(start_ + mix * (requested - start_), -limit, limit);
@@ -474,7 +489,24 @@ float Haptics::step(const Config& c, float angle, float velocity, DetentResponse
     float iq = -damping * velocity;
     if (c.mode == Mode::spring) {
         response.center_strength = 0;
-        iq = endstop_current(angle - origin_, velocity, c.width, c.strength, damping, damping, response);
+        float stiffness = c.strength;
+        float drag = damping;
+        // On the unloaded 22008 the sampled spring can sustain a ~110 Hz
+        // reversal near center, much larger than the cogging signal. Reduce
+        // only its dynamic inner slope after motion in BOTH directions.
+        // Keep the spring origin, static slope and outer return unchanged.
+        if (response.shaped && dt > 0 && dt <= .002f && stiffness > 5.5f) {
+            const float reversing = std::min(response.positive_speed, response.negative_speed);
+            spring_reversal_ = std::max(spring_reversal_ * (1 - dt / .15f),
+                                        smooth_unit((reversing - .15f) * 4));
+            const float inner = smooth_unit((.050f - std::abs(error)) / .025f);
+            const float reduction = spring_reversal_ * inner;
+            stiffness = std::min(stiffness, 5.5f / std::max(5.5f / max_haptic_strength, reduction));
+            // Excess derivative gain also oscillates on this unloaded rotor
+            // as the speed peaks decay. Recover damping with the stiffness.
+            drag += smooth_unit(3 * reduction) * (.014f - drag);
+        } else spring_reversal_ = 0;
+        iq = endstop_current(angle - origin_, velocity, c.width, stiffness, drag, drag, response);
     } else if (endstop) iq = endstop_current(error, velocity, c.width, c.endstop, damping, c.damping, response);
     else if (c.mode != Mode::free) {
         if (c.strength == 0) response = {};

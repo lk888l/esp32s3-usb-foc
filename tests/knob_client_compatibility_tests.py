@@ -49,6 +49,7 @@ class SerialFixture:
     last = None
     reject_configures = ()
     lose_first_configure_reply = False
+    active_velocity = 0.
 
     def __init__(self, *args, **kwargs):
         SerialFixture.last = self
@@ -117,7 +118,8 @@ class SerialFixture:
                      position=self.config["reference_modes"].get(str(mode), {}).get("position", 0),
                      uptime_ms=FIXTURE["uptime_ms"] + round(Clock.now * 1000),
                      control_cycles=FIXTURE["control_cycles"] + round(Clock.now * 5000),
-                     velocity=0., target=0., iq=0., duty=[0, 0, 0])
+                     velocity=self.active_velocity if self.state == "active" else 0.,
+                     target=0., iq=0., duty=[0, 0, 0])
         if error:
             reply["error"] = error
         self.pending.extend(json.dumps(reply, allow_nan=False).encode() + b"\n")
@@ -210,6 +212,21 @@ class ClientCompatibilityTests(unittest.TestCase):
         self.assertEqual(peer.config["mode"], 16)
         self.assertEqual(peer.config["reference_modes"], peer.original["reference_modes"])
         self.assertIn("enable", [request["op"] for request, _ in peer.writes])
+
+    def test_manual_flywheel_shows_live_reference_and_derating(self):
+        hold = dict(reference=0, coasting=True, limit_reason="voltage",
+                    max_hold_speed=63.1, voltage_margin=.8)
+        with patch.dict(FIXTURE, frictionless=hold, bus_voltage=11.55), \
+                patch.object(SerialFixture, "active_velocity", 70), \
+                patch.object(sys, "argv", ["knobctl", "--port", "OFFLINE", "enable",
+                                         "--mode", "16", "--seconds", ".1"]), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            knobctl.main()
+        progress = json.loads(output.getvalue().splitlines()[-1])
+        self.assertEqual(progress["velocity"], 70)
+        self.assertEqual(progress["bus_voltage"], 11.55)
+        self.assertEqual(progress["frictionless"], hold)
+        self.assert_closed_and_stopped()
 
     def test_observer_only_changes_the_feedback_selection(self):
         for mode in ["raw", "shadow", "ekf", "ekf_ff"]:

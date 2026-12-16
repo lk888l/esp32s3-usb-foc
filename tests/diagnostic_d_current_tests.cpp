@@ -5,9 +5,72 @@
 using namespace knob;
 
 int main() {
+    for (float sign : {-1.f, 1.f}) {
+        DiagnosticPlan fast{Mode::frictionless, sign * 100, .10f, 600000, 10000000,
+                            DiagnosticAxis::q, DiagnosticProfile::high_speed_flick};
+        assert(valid_diagnostic_plan(fast, .1f) && fast.fingertip());
+        assert(!valid_diagnostic_plan(fast, .09f));
+        assert(!diagnostic_speed_guard(fast, 100 * sign, 110 * sign, 100));
+        assert(diagnostic_speed_guard(fast, 100 * sign, 110.1f * sign, 100));
+        assert(diagnostic_speed_guard(fast, 111 * sign, 90 * sign, 100));
+        assert(diagnostic_speed_guard(fast, 0, 0, 99.99f));
+        assert(diagnostic_flick(fast, 0, 0, 0, 0) == 0);
+        assert(std::abs(diagnostic_flick(fast, 125000, 2.34375f * sign, 50 * sign, 0) -
+                        .036f * sign) < 1e-5f);
+        assert(diagnostic_flick(fast, 125000, 0, 0, .05f * sign) == .10f * sign);
+        assert(std::abs(diagnostic_flick(fast, 250000, 12.5f * sign, 100 * sign, 0)) < 1e-5f);
+        assert(diagnostic_flick(fast, 600000, 0, 0, .013f) == .013f);
+        fast.current = .1201f; assert(!valid_diagnostic_plan(fast, .8f));
+        fast.current = .12f; fast.drive_us = 249999; assert(!valid_diagnostic_plan(fast, .8f));
+        fast.drive_us = 1200001; assert(!valid_diagnostic_plan(fast, .8f));
+        fast.drive_us = 600000; fast.velocity = sign * 100.01f; assert(!valid_diagnostic_plan(fast, .8f));
+        fast.velocity = sign * 10; fast.mode = Mode::detents; assert(!valid_diagnostic_plan(fast, .8f));
+        fast.mode = Mode::frictionless; fast.axis = DiagnosticAxis::d; assert(!valid_diagnostic_plan(fast, .8f));
+        fast.axis = DiagnosticAxis::q; fast.profile = DiagnosticProfile::normal;
+        fast.velocity = sign * 60.01f;
+        assert(!valid_diagnostic_plan(fast, .8f));
+        assert(diagnostic_speed_guard(fast, 75.1f * sign, 70, 100));
+    }
+    DiagnosticPlan flick{Mode::frictionless, 5, .10f, 300000, 1000000, DiagnosticAxis::q, DiagnosticProfile::flick};
+    assert(valid_diagnostic_plan(flick, .8f));
+    assert(!valid_diagnostic_plan(flick, .08f));
+    assert(diagnostic_flick(flick, 100000, 0, 0, .05f) == .10f);
+    assert(diagnostic_flick(flick, 100000, 2, 10, -.05f) == -.10f);
+    assert(diagnostic_flick(flick, 300000, 2, 10, .03f) == .03f);
+    auto touch = flick;
+    auto compensated = flick;
+    compensated.profile = DiagnosticProfile::compensated;
+    assert(!compensated.fingertip() && valid_diagnostic_plan(compensated, .8f));
+    assert(!flick.handoff_trace() && !compensated.handoff_trace());
+    assert(!valid_diagnostic_plan(compensated, .08f));
+    compensated.mode = Mode::free;
+    assert(!valid_diagnostic_plan(compensated, .8f));
+    compensated.mode = Mode::frictionless;
+    compensated.current = .125f;
+    assert(!valid_diagnostic_plan(compensated, .8f));
+    touch.profile = DiagnosticProfile::touch;
+    assert(!touch.handoff_trace());
+    assert(!valid_diagnostic_plan(touch, .8f));
+    touch.drive_us = 950000;
+    assert(valid_diagnostic_plan(touch, .8f));
+    assert(diagnostic_flick(touch, 500000, 2, 10, .03f) == .03f);
+    assert(diagnostic_flick(touch, touch_start_us, 0, 10, 0) == -.10f);
+    touch.touch_velocity = 7;
+    assert(diagnostic_flick(touch, touch_start_us, 0, 5, 0) > 0);
+    assert(diagnostic_flick(touch, touch.drive_us, 0, 0, .02f) == .02f);
+    touch.touch_velocity = -13; assert(!valid_diagnostic_plan(touch, .8f));
+    auto slow = flick;
+    slow.velocity = -.3f; assert(valid_diagnostic_plan(slow, .8f));
+    slow.profile = DiagnosticProfile::normal; assert(!valid_diagnostic_plan(slow, .8f));
+    slow.profile = DiagnosticProfile::flick;
+    slow.velocity = .299f; assert(!valid_diagnostic_plan(slow, .8f));
+    flick.velocity = 13; assert(!valid_diagnostic_plan(flick, .8f));
+    flick.velocity = 2; flick.drive_us = 1200001; assert(!valid_diagnostic_plan(flick, .8f));
+    flick.drive_us = 1200000; flick.mode = Mode::free; assert(!valid_diagnostic_plan(flick, .8f));
     DiagnosticPlan identification{Mode::free, 0, .16f, 800000, 100000, DiagnosticAxis::d, DiagnosticProfile::step};
     auto release = identification;
     release.profile = DiagnosticProfile::release;
+    assert(release.handoff_trace());
     assert(!valid_diagnostic_plan(release, .8f));
     release.axis = DiagnosticAxis::q;
     release.velocity = -26;

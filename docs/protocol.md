@@ -1,6 +1,112 @@
 # SmartKnob USB 协议 v1
 
-当前固件为 **`dma-v31-capture`**，协议仍为 v1，沿用 `20k65_sampling`、20 kHz PWM 和 5 kHz 控制。保留[校准过程及逐点复核数据](#校准请求与质量结果)、[双指滚动和鼠标回退](usb-wheel.md)。2026-11-05 的占空比实验已回滚，详见[实验与最终恢复记录](duty90-20261105.md)。采样检查工具按设备 `control_nominal_hz` 的 98% 设置默认有效频率门槛，并验证实际锁存 duty，失败后停止后续电流阶梯。
+当前固件为 **`dma-v34-high-speed-flywheel`**，协议仍为 v1，沿用 `20k65_sampling`、20 kHz PWM 和 5 kHz 控制。保留[校准过程及逐点复核数据](#校准请求与质量结果)、[双指滚动和鼠标回退](usb-wheel.md)。2026-11-05 的占空比实验已回滚，详见[实验与最终恢复记录](duty90-20261105.md)。采样检查工具按设备 `control_nominal_hz` 的 98% 设置默认有效频率门槛，并验证实际锁存 duty，失败后停止后续电流阶梯。
+
+## v34 模式 16 高速飞轮
+
+仍使用下文的五个配置参数和 NVS 格式。高速扩展要求已验证的 7 极对校准、MT6701、实测母线、0.15 V/A、5 kHz、20k65 及 `ekf_ff`。其余配置、其他模式及校准保留各自的保护。以下为顶层 `frictionless` 新增的只读字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `max_hold_speed` | 模式 16 在实测电压下能建立的最高参考转速 W，单位 rad/s，上限 100。未启用高速扩展时返回原渐退起点 25 |
+| `voltage_margin` | 当前可用 dq 电压幅值减去已下发的 dq 电压矢量长度，单位 V。停机时没有驱动电压，不能用这个值代替运行中的实测余量 |
+| `limit_reason` | `none`、`speed`、`voltage`、`current` 或 `observer`。`voltage` 也表示 W 因供电不足而低于 100，当前转速可能仍可保持 |
+| `coasting` | 当前是否已撤掉保持、等待滑降后重新接管。为真时目标 Iq 为零，FOC 仍调节电流 |
+
+用实测可用电压 U 估算 `W = clamp((0.90 × U − 8.9 × 0.12) / 0.0448, 0, 100)`。供电下降时立即收紧，恢复时每秒最多增加 100 rad/s。模式 16 高速扩展下，`haptic_fade_start` 和 `haptic_resume_speed` 为 W，`haptic_speed_cutoff` 为 W+10，`haptic_resume_hold_ms` 为 30，`haptic_fade_in_ms` 为 50。超过 W 后平滑衰减，连续越过迟滞带 30 ms 或达到硬截止会释放旧参考。回到范围内并连续满足恢复条件 30 ms 后重新从实速取速。齿槽表仍在 10–25 rad/s 渐退，权重为零不代表停止保持。
+
+### 高速起拨诊断
+
+只有同时打开 `CONFIG_KNOB_DIAGNOSTICS` 和 `CONFIG_KNOB_CURRENT_TRACE` 的测试镜像才有此入口。先检查 `diagnostic.high_speed_flick_supported`、`bus_voltage_valid` 和 `frictionless.max_hold_speed`。电机应固定、空载且转子静止。该命令会自动转动电机。
+
+```json
+{"id":34,"op":"diagnose","profile":"high_speed_flick","mode":16,"velocity":10,"current":0.10,"drive_ms":600,"observe_ms":10000}
+```
+
+仅限 q 轴，速度绝对值 10–100 rad/s。示例中的电流、驱动和观察时间为默认值，允许范围分别为 0.02–0.12 A、250–1200 ms、500–10000 ms，电流还受运行限流约束。虚拟手指用 250 ms 加速，合成目标在接触期间统一限流，飞轮始终自行判断实际转速。校准、观测器、静止或实测电压检查不通过时不起拨。任一速度估计超过请求绝对值加 10 rad/s、母线余量不足、失去反馈或触发保护会终止测试。普通速度诊断仍限请求 60 rad/s、超过 75 rad/s 停机，低速手势仍限 12 rad/s。
+
+观察段逐周期统计 `diagnostic.tracking_samples`、`tracking_speed_std`、`lost_hold`、`saturated_samples` 和 `limited_samples`，依次为保持样本数、保持转速标准差、是否丢失或更换参考、接近电压饱和及电流受限的样本数。尚无保持样本时不返回标准差。详见[分级验收和记录](flywheel-v34.md)。
+
+从起拨到结束，速度保护路径还记录 `diagnostic.min_bus_voltage`（V）、`min_bus_us`（相对起拨的 µs）和 `min_hold_speed`（对应母线下的可保持速度，rad/s）。它们保留在测试结束或中止后的快照中。供电短时下降可能发生在两条降采样记录之间，此时用这些字段核对停机原因。锁存故障后工具只读取已冻结的轨迹并报告待恢复项，不清除故障。
+
+## v33 模式 16 飞轮
+
+沿用 `config.mode=16` 和 `config.frictionless` 的五项参数，配置和 NVS 记录布局不变。慢拨时按位移逐渐助力，约 1.25 rad/s 以上且方向、位移和速度趋势都满足条件才取速。滑行中遇到持续推转或短触形成的新速度时重新取速，停下或反向清空旧目标。`scale=0` 关闭本模式的助力、保持和齿槽补偿。
+
+模式 16 使用合格的机械角表，要求全局开启、第 16 位被选中、增益和补偿限流均大于零。有效增益为 0.8，补偿限流取用户值和 30 mA 的较小值。只在检测到运动时生效，忽略 `static_enabled`。其余模式沿用 v32 设置。关闭或没有合格表时仍提供损耗前馈和速度保持。模式 16 的总电流上限仍取用户配置、0.8 A 和当前可用预算的最小值。
+
+顶层 `frictionless` 返回以下运行信息。实际总目标见 `target`。
+
+| 字段 | 含义 |
+| --- | --- |
+| `phase` | 0 静止，1 普通诊断驱动观察，2 保持，3 让步，4 慢拨助力或取速中 |
+| `reference` | 当前保持的机械角速度，单位 rad/s。尚未取速时为 0 |
+| `feedforward`、`correction` | 损耗前馈和速度纠偏，单位 A。齿槽电流另见 `cogging.current` |
+| `angle_compensation` | 当前模式 16 的角度补偿通道是否活动。表值过零时电流可为零 |
+| `cogging_gain` | 合格表和齿槽设置允许的模式 16 增益，0 或 0.8。静止时也能读取 |
+| `map_weight` | 本周期前馈采用的上周期补偿权重，含速度渐退和用户限流折减，范围 0–1 |
+| `feedback_weight`、`unloading` | 比例纠偏的有效权重 0–1，以及是否正在减弱保持或已让步 |
+
+### 飞轮诊断
+
+仅 `CONFIG_KNOB_DIAGNOSTICS=y` 且 `CONFIG_KNOB_CURRENT_TRACE=y` 的测试镜像支持以下三种 `diagnose`。均要求 `axis="q"`、`mode=16`、`current` 为 0.02–0.12 A 且不超过运行限流，`observe_ms` 为 500–10000。前两种测试在接触时叠加受限的弹簧和阻尼，按同一 `current` 限制合成目标。离开后执行普通飞轮控制。该测试会让电机真实旋转。
+
+- `profile="flick"` 用于起拨和松手。速度绝对值 0.3–12 rad/s，`drive_ms` 为 50–1200。虚拟手指在前 60 ms 加速，驱动阶段也经过正常的位移判定和取速。
+- `profile="touch"` 在 0–300 ms 起拨，300–600 ms 自由滑行，600 ms 再接触直到 `drive_ms`。初始速度绝对值 1–12 rad/s，`drive_ms` 为 650–1200。必填的 `touch_velocity` 为 −12 至 12 rad/s，0 模拟按停，异号模拟反向。
+- `profile="compensated"` 使用原速度 PI，在同一个测试电流上限内加入已启用的齿槽表前馈。驱动时保持控制器只观察，释放时取实测速度。速度绝对值 1–12 rad/s，`drive_ms` 为 50–1200。要求模式 16 的表合格且已启用、`scale` 非零，否则返回 `diagnostic_cogging_required`。省略 `profile` 的原速度 PI 对照在驱动阶段仍绕过补偿。
+
+q 轴记录仍为 20 列。`flags` 的 bit 12 表示正在卸力且有效比例权重已降至 0.5 或以下，bit 13 表示齿槽补偿通道活动。按停后用 `phase=0`、零参考、零纠偏、零前馈和 bit 13 清零判断控制器已退出。接触期间的 `target` 还包含模拟手指的力量。按时间戳解读降采样结果，见[测试方法与边界](flywheel-20261216.md)。
+
+## v32 齿槽补偿
+
+### 空载标定和读取
+
+电机底座需固定，转子空载且能自由转动。仅在 `idle` 且 `calibration_quality.verified=true` 时发送一次 `{"id":31,"op":"calibrate_cogging"}`。此命令会自动驱动转子正反转。沿用已接受的电角度校准，保持原 `calibrate` 的行为和超时。独立标定的目标电流上限为 `min(0.10 A, config.current_limit)`。总期限 300 秒，主机等待 310 秒。标定期间仅允许 `status` 和 `disable`，其他操作返回 `cogging_busy`。暂时阻止 USB 滚动，保持原滚动开关，结束后从新角度重新计数。
+
+每段依次经过 `offsets`、`sweep`、`settle`。轮询 `cogging_report.busy` 直到为 false。仅在 `state=idle`、`fault=none`、三相占空比为零、`cogging_report.passed=true` 和 `cogging.valid=true` 时判定本次成功。新表先存 RAM，停机显式 `save` 才写入 NVS。取消、采集失败或验证不通过均保留上次合格表。故障停机后应查明原因，再显式 `clear`。无有效表时请求启用或导出将返回 `cogging_calibrate_first`。
+
+[命令行工具](../tools/cogging.py)的 `calibrate` 只发送一次启动命令，Ctrl+C 或等待超时时尝试发送 `disable`。标定由设备自行执行。若 `host_lease_ms=0`，关闭串口不会触发租约超时，断开 USB 数据连接也无法确认已停机。请在标定结束或收到关断回复后再接触转子。工具的 `status`、`export` 和 `configure` 不启动电机，也不会替用户保存。
+
+在 0.5、1.0 rad/s 两个速度下，正反向各采三圈。匀速段按绝对机械角对齐，分格统计机械方向目标 Iq 和实测 Iq。合格圈每格至少 6 个样本，剔除比例不超过 5%，各格平均目标与平均实测的差值 RMS 不超过 15 mA。同速同向的三圈两两相关系数和两种速度双向平均结果的相关系数都须达到 0.90。各圈等权平均后去直流，以相邻三点的 1∶2∶1 权重环形平滑，要求表的 RMS 至少为 1 mA、峰值不超过 100 mA。
+
+最后四圈在独立的 ±0.75 rad/s 下，先关闭补偿，再按增益 0.5、上限 30 mA 开启。每个方向的速度误差 RMS 都要至少降低 20%。速度误差使用编码器的 10 ms 滤波速度，包含未用于建表的限流帧。全程保留实测折返、过流、反馈、速度和跟踪保护。
+
+实测限流令指令连续受限达到半格角度、10 ms 或跟踪误差达到 0.032 rad 时，先关断输出。误差超过 0.035 rad 会报跟踪故障。在仍有跟踪余量时，可保留已采的合格数据，从缺样处之前约 0.10 rad 重新进入匀速采集。起步阶段首次短暂中断可回到原起点。续扫前重新停稳、测零偏，`reposition` 段以不超过 1 rad/s 的计划速度返回助跑位置。需要回退超过 1.1 rad 时拒绝移动。回退、加速和助跑不参与建表，重叠区按格求均值，同一圈仍只占一份权重。过流、失去反馈等故障立即停机。不要握住或阻挡电机。
+
+| 字段 | 含义 |
+|---|---|
+| `cogging.valid` | 当前装配有已通过独立验证的补偿表 |
+| `cogging.active`、`current` | 本拍是否使用补偿，及其在模式过渡、全局速度包络与实测电流折返前的附加电流，单位 A，正号指编码器增角方向 |
+| `cogging.points`、`unit_a` | 512 个点，每个有符号计数为 0.0001 A |
+| `cogging_report.stage` | 最近一次尝试的阶段，依次会出现 `offsets`、`ramp`、`forward` 或 `reverse`、`brake`、`evaluate`、`settle`，独立验证使用 `verify_off` 和 `verify_on`。终态为 `complete`、`failed` 或 `cancelled`，重启后为 `not_run` |
+| `cogging_report.busy`、`passed`、`cancelled`、`error` | 本次是否进行中、通过、取消和失败原因。重新上电后已存表的质量仍在 `cogging` |
+| `cogging_report.pass`、`passes`、`progress`、`elapsed_s`、`target_speed` | 已启动的圈序号、总圈数 16、进度 0–1、已用秒数、该圈的有符号匀速目标 rad/s |
+| `cogging_report.resumes` | 停稳后续扫的段数，状态中可见 `resume`、`reposition`。同一圈的单次采集最多续扫 8 次，全程最多 64 次 |
+| `cogging_report.retries` | 起步连续受限、前段有效帧太少或折返导致覆盖不足时，丢弃当前圈并显示 `retry`。每圈最多重采一次，总计最多四次。续扫和整圈重采均受 300 秒总期限限制 |
+| `cogging_report.samples`、`rejected`、`discarded`、`min_bin_samples` | 匀速采集区间的合格帧数、单独剔除帧数、因整圈重采而丢弃的原合格帧数、已处理各合格圈中单格最少帧数。ADC 无效帧由原独立计数器报告 |
+| `repeatability`、`speed_correlation` | `cogging` 与 `cogging_report` 均提供。分别为同速同向各圈两两相关系数的最小值、两个速度下双向半和的相关系数 |
+| `tracking_rms`、`peak`、`rms` | 两个对象均提供。各圈中最差的分格平均目标与实测 Iq 差值 RMS、原表峰值和 RMS，单位 A |
+| `speed_rms_off`、`speed_rms_on` | 两个对象均提供。0.75 rad/s 独立验证时关闭与开启补偿的速度误差 RMS，按 [正、反] 排列，单位 rad/s |
+
+在 idle 发送 `{"id":32,"op":"cogging_read","offset":0}` 可额外得到 `cogging.offset` 及 `cogging.values`。偏移须为 0–511 的整数，每次最多 64 个有符号整数，按实际返回长度推进。索引 i 对应从绝对机械零点起 `i × 360° / 512`。沿机械角递增存储，最后一点插值回第 0 点。表中的值已经是补偿方向。导出不受使能、增益和模式掩码影响。
+
+### 运行设置
+
+`configure` 的完整公共配置中可以附带以下 `config.cogging` 对象。省略整个对象会保留原值，提供时必须包含全部五项。可在线调整，参数只写 RAM。
+
+```json
+{"enabled":false,"static_enabled":false,"mode_mask":131071,"gain":0.5,"current_limit":0.03}
+```
+
+- `enabled` 是全局开关。`static_enabled` 允许在已使能的模式 0–15 下静止施加补偿。两个字段均为布尔值，出厂均关闭。开启静态补偿后，停稳时可能仍有电流，`disable` 始终立即关断。
+- 模式 0–15 关闭静止补偿时，速度绝对值连续 4 ms 超过 0.12 rad/s 后开始助力，连续 20 ms 低于 0.06 rad/s 后开始退出，淡入和淡出各约 20 ms。短暂过零保持原权重。模式 16 通过独立的位移判定后才助力，慢拨时可用约 67 ms 淡入，确认停转立即清零。
+- `mode_mask` 是 0–131071 的整数，第 n 位对应模式 n。例如模式 0、5、16 对应 65569。默认全选。参考模式与模式 16 的 `scale=0` 时不注入补偿。模式 16 的 `frictionless.angle_compensation` 反映实际运行状态。
+- `gain` 为 0–1 的倍率。`current_limit` 为 0–0.10 A 的独立限幅。模式 16 的有效值见上文。先乘增益再限幅，保留主手感的电流预算。10–25 rad/s 渐退，达到 25 rad/s 退出，原有高速暂停和电流保护继续生效。
+- `cogging_v1` 单独存储版本、配置、表和质量，带 CRC 并绑定编码器类型、采样增益、方向、极对数和电零点。缺失、损坏或身份不符时禁用，不改变原有电气及手感参数。重新接受电角度校准后需重做齿槽标定，逻辑 `zero` 不改变补偿相位。更换电机或移动编码器、磁铁后应重新进行两项校准。
+
+### 弹簧回中
+
+在默认 `ekf_ff` 路径下，模式 3 的高刚度弹簧在中心附近检测到双向运动时，会暂时降低中心刚度和阻尼，抑制空载回中后的反复振荡。调节在距中心 0.025 rad 内最强，到 0.05 rad 退出，双向运动消失后按约 150 ms 的时间常数恢复。这个调整独立于齿槽开关，不改变保存的参数、弹簧原点或挡号。
 
 ## v31 换挡与电流观测
 
@@ -142,7 +248,7 @@ v31 的比例项限制见[换挡与电流观测](#v31-换挡与电流观测)。�
 
 完整 `configure.config` 可附加 `frictionless:{friction,viscous,scale,hold_kp,hold_ki}`，提供该对象时五项必须齐全；遗漏则保留当前值，兼容旧客户端。单位分别为 A、A/(rad/s)、无量纲、A/(rad/s)、A/rad。范围依次是 0–0.8、0–0.02、0–10、0–1、0–5。`scale=0` 为持续零 Iq 对照。参数随显式 save 写入独立 CRC 记录 `frictionless_v1`，原 settings_v1 的 56 字节 Config 与校准布局不变。上电仍停机。
 
-顶层 `frictionless` 遥测含 phase（0静止、1诊断观察、2保持、3让步、4起拨获取）、reference（rad/s）、correction 和 feedforward（A），angle_compensation=false。无摩擦静止时继续零 Iq 闭环，因此 quiet_output=false；pulse 在此模式不产生点击。25–40 rad/s 原速度包络、限流和故障保护保留。模式表、具体机制、参考移植差异与本轮实机结果见[运行模式记录](reference-modes-20261106.md)。
+顶层 `frictionless` 遥测含 phase（0静止、1诊断观察、2保持、3让步、4起拨获取）、reference（rad/s）、correction 和 feedforward（A）。从 v32 起，`angle_compensation` 表示模式 16 正在使用齿槽补偿。默认静止时继续零 Iq 闭环，`quiet_output=false`。仅 v32 允许此模式静止时叠加补偿，v33 起静止一律清零。pulse 在此模式不产生点击。v34 的限速规则见[高速飞轮](#v34-模式-16-高速飞轮)。模式表、具体机制、参考移植差异与早期实机结果见[运行模式记录](reference-modes-20261106.md)。
 
 ## 2026-11-06 v19：双向校准、质量记录与结果保留
 
@@ -319,6 +425,8 @@ USB 发送改为每次最多 **512 字节**，修复扩展诊断回复超过 409
 | `status` | 查询全部快照，仅在启用 `KNOB_HOST_LEASE_MS` 时续期通讯租约 |
 | `configure` | 完整替换 `config`；先整体验证，失败时不修改任何参数 |
 | `calibrate` | 仅 idle 可开始：每相 512 样本零偏、三相对应关系/极性检查、正反向各 29 点、拟合和 6 点复核；允许有界升流重试；全部通过才发布结果并返回 idle，取消/失败保留旧结果 |
+| `calibrate_cogging` | 仅 idle 且电角度校准已验证时开始独立空载扫描，`disable` 可取消 |
+| `cogging_read` | 仅 idle 可分页读取已接受的机械角补偿表，见 [v32 齿槽补偿](#v32-齿槽补偿) |
 | `enable` | 必须已经校准且 idle；每相重采 512 个有效零偏样本并通过质量检查后启动手感 |
 | `disable` | 立即释放电机；取消正在进行的校准并保留原已接受结果；已有 fault 保留 |
 | `clear` | 停机状态下清除锁存故障；初始化失败时重试硬件初始化 |
@@ -427,7 +535,7 @@ v6 继续沿用 v4 已清理的输入路径：不使用 0.15 ms 双级位置平�
 
 ## 高速触觉衰减
 
-正常力反馈运行时，超速属于临时触觉限制：状态保持 `active`、`fault:"none"`，不拉低驱动使能，也不要求重新点击使能。绝对速度在 25–40 rad/s 之间时以 smoothstep 曲线逐渐减弱全部效果；达到 40 rad/s 后进入暂停，力度系数在约 10 ms 内收敛到 0。回落到 5 rad/s 或以下并连续稳定 30 ms 才解除暂停，力度从 0 到 1 至少用约 500 ms，避免在阈值附近反复开关。再次超速会重新收减。
+普通模式及未满足高速扩展条件的模式 16 在超速时保持 `active`、`fault:"none"`。绝对速度在 25–40 rad/s 之间时以 smoothstep 曲线逐渐减弱全部效果，达到 40 rad/s 后进入暂停，力度系数在约 10 ms 内收敛到 0。回落到 5 rad/s 或以下并连续稳定 30 ms 才解除暂停，力度从 0 到 1 至少用约 500 ms。使用高速飞轮时，这个限速器仍在后台跟踪转速，切回普通模式立即生效。
 
 力度在所有效果（含阻尼、弹簧、端点和点击）合并并限流后统一缩放，再经过实测电流限幅和 d/q 电流 PI；暂停期间仍闭环调节零目标电流。虚拟档位持续跟踪角度，恢复不会追回积压档位。模式切换、在线调参及 `zero` 不重置高速暂停状态；弹簧原点和有限行程边界保持各自语义。阈值固定在固件中，不更改 `Config` 或 NVS 格式。
 
@@ -492,7 +600,7 @@ v4 保留兼容字段 `detent_quiet_velocity:false`，实验性的两编码器�
 - `current_peak_trip` / `current_peak_trip_ms`：快速保护阈值 5 A / 暴露预算 1 ms。`current_overload_trip_ms` 为普通超限暴露预算 20 ms，`current_trip_recovery_ratio` 为恢复时间倍率 4。`current_absolute_trip` 当前为 6 A。上位机应读取固件报告值，不沿用旧版 1.25 A / 1.75 A 常量。
 - `current_target_limit` / `current_limited`：收减后可用的 q 轴目标幅度 A / 是否正在限流；停机时幅度为 0。
 - `fault_current_valid` / `fault_currents` / `fault_current_trip_limit` 表示首次过流停机时的有效标志、U/V/W 电流 A 和当时持续过流阈值 A，锁存至 `clear`。v30 的 `fault_motion` 适用于所有锁存故障，其存在与过流现场是否有效相互独立。
-- `haptic_scale`：实际触觉力度系数 0–1；非 active 状态为 0。`speed_limited` 表示力度尚未完全恢复；`haptic_paused` 表示达到高速阈值后仍等待减速，暂停刚开始的淡出阶段系数可以大于 0。`haptic_fade_start` / `haptic_speed_cutoff` 是渐弱及暂停阈值（rad/s，当前 25 / 40）。`haptic_resume_speed` 为恢复速度（5 rad/s），`haptic_resume_hold_ms` 为低速保持时间（约 30 ms），`haptic_fade_in_ms` 为完整恢复时间（500 ms）。这些是可选遥测字段；旧上位机可忽略，协议仍为 v1。
+- `haptic_scale` 为实际触觉力度系数 0–1，非 active 状态为 0。`speed_limited` 表示力度尚未完全恢复，`haptic_paused` 表示仍等待减速，普通模式暂停刚开始时系数可以大于 0。`haptic_fade_start` 和 `haptic_speed_cutoff` 是渐弱及截止阈值（rad/s）。`haptic_resume_speed` 为恢复速度，`haptic_resume_hold_ms` 为等待时间，`haptic_fade_in_ms` 为完整恢复时间。五项均报告当前模式的实际阈值，协议仍为 v1。
 - `calibration`：valid、direction（±1）、pole_pairs（固定 7）、electrical_zero（rad）。NVS 同时保存编码器身份；读取旧版本时将其视为 AS5600 校准。与当前源码所选类型不匹配时仍恢复 `config`，但 `calibration.valid` 为 false，`enable` 返回 `calibrate_first`。重新校准并在停机后 `save`，才保存新编码器的校准。更换同型号传感器或调整机械安装也应重新校准，类型身份不能自动识别这类机械变化。
 - `calibration_quality` / `calibration_report`：分别为已接受结果的质量证据和最近一次尝试，详见“校准请求与质量结果”。取消或失败只更新后者，不能据后者覆盖仍被保留的已接受结果。
 
@@ -546,7 +654,7 @@ v31 增加按位移交还控制权的 `profile="travel"`。仅当 `diagnostic.tr
 {"id":13,"op":"diagnose","axis":"d","mode":0,"velocity":0,"current":0.3,"drive_ms":500,"observe_ms":500}
 ```
 
-`diagnose` 仅在 idle 且已校准时启动独立 FreeRTOS 任务。省略 `axis` 或指定 `"q"` 时执行加速/释放：mode=0–16，velocity 的绝对值 1–60 rad/s，current=0.02–0.25 A，drive_ms=50–3000，observe_ms=500–10000。驱动采用独立速度 PI（Kp=0.015、Ki=0.04），前 50 ms 爬升目标；无摩擦保持控制器在这段时间只观察，释放时获取实测速度。`current` 只限制驱动阶段的测试目标；释放阶段恢复当前配置的手感及运行电流上限。正常电流调节和所有硬件保护保留；速度超过 75 rad/s 中止。总期限由电机控制任务在 ADC 有效性判断前检查，采样失败不会延长驱动；测试任务在固定计划内续期租约，无需 USB 持续轮询。结束停机并恢复原 RAM 配置，不保存 NVS。上电不自动测试。
+`diagnose` 仅在 idle 且已校准时启动独立 FreeRTOS 任务。未指定 `profile` 时，省略 `axis` 或指定 `"q"` 会执行普通加速/释放：mode=0–16，velocity 的绝对值 1–60 rad/s，current=0.02–0.25 A，drive_ms=50–3000，observe_ms=500–10000。驱动采用独立速度 PI（Kp=0.015、Ki=0.04），前 50 ms 爬升目标；无摩擦保持控制器在这段时间只观察，释放时获取实测速度。`current` 只限制驱动阶段的测试目标；释放阶段恢复当前配置的手感及运行电流上限。正常电流调节和所有硬件保护保留；速度超过 75 rad/s 中止。总期限由电机控制任务在 ADC 有效性判断前检查，采样失败不会延长驱动；测试任务在固定计划内续期租约，无需 USB 持续轮询。结束停机并恢复原 RAM 配置，不保存 NVS。上电不自动测试。
 
 `axis:"d"` 选择 v10 固定参考系注流。`mode` 和 `velocity` 可以省略，默认 0；显式给出 velocity 时必须为 0。`current` 范围为 **0.05–3 A**，且不得超过当前 `config.current_limit`；`drive_ms=50–30000`，`observe_ms=100–1000`。请求电流先经过约 200 ms 的平滑爬升，再由正常限流器和 PI 调节；drive_ms 小于 200 时会在爬升完成前结束。`target_d` 报告限流后的实际请求，配置或请求为 3 A 不表示绕组已达到 3 A。
 
@@ -556,9 +664,9 @@ d 轴驱动期满后立即请求零电压，观察阶段继续保持零输出；
 
 诊断运行期间只接受主机 `status` 和 `disable`；后者取消计划且阻止排队的测试使能重新运行。普通配置/使能命令被拒绝。完成后 `diagnostic_read` 每次取最多 4 个样本，offset 为已有样本数，从 0 逐页读取。
 
-可选 `diagnostic` 对象含 busy、cancelled、axis、reference、stage、count、peak_speed、peak_current、muted_samples、recovered。stage：0=空闲，1=准备，2=测试驱动，3=释放，4=完成，5=中止，6=普通手拨记录中，7=手拨记录已冻结。recovered 表示 q 轴释放阶段经历完整静音后力度恢复到 1；不等同于机械已完全静止，也不是 d 轴诊断的电流跟踪验收值。q 轴驱动阶段的测试电流用于模拟外部甩转，因此不受触觉静音系数影响，仍受电流限制约束。
+可选 `diagnostic` 对象含 busy、cancelled、axis、reference、stage、count、peak_speed、peak_current、muted_samples、recovered。stage：0=空闲，1=准备，2=测试驱动，3=释放，4=完成，5=中止，6=普通手拨记录中，7=手拨记录已冻结。recovered 表示 q 轴释放阶段经历完整静音后力度恢复到 1；不等同于机械已完全静止，也不是 d 轴诊断的电流跟踪验收值。普通 q 轴驱动阶段的测试电流用于模拟外部甩转，因此不受触觉静音系数影响，仍受电流限制约束。
 
-样本的前 16 列为 `[elapsed_us, angle, velocity, target, iq, id_current, haptic_scale, voltage_q, phase_peak, flags, velocity_fast, voltage_d, adc_raw_a, adc_raw_b, sample_start_tick, sample_end_tick]`。v2 在旧版 12 项数组末尾追加两相原始 ADC 码及采样窗口时刻。读取旧固件时应接受缺少末尾四项。flags 的低 8 位为 stage，bit 8 为 haptic_paused，bit 9 为 speed_limited，bits 16–17 / 18–19 为两次实际采样的相号 0/1/2。电流方向与普通遥测相同。取回样本使用原协议身份、请求 ID 和当前 32768 字节主机回复缓冲上限（请求正文最大 2047 字节）。
+样本的前 16 列为 `[elapsed_us, angle, velocity, target, iq, id_current, haptic_scale, voltage_q, phase_peak, flags, velocity_fast, voltage_d, adc_raw_a, adc_raw_b, sample_start_tick, sample_end_tick]`。v2 在旧版 12 项数组末尾追加两相原始 ADC 码及采样窗口时刻。读取旧固件时应接受缺少末尾四项。flags 的低 8 位为 stage，bit 8 为 haptic_paused，bit 9 为 speed_limited，v33 q 轴 bit 12–13 见[模式 16 飞轮](#v33-模式-16-飞轮)，bits 16–17 / 18–19 为两次实际采样的相号 0/1/2。电流方向与普通遥测相同。取回样本使用原协议身份、请求 ID 和当前 32768 字节主机回复缓冲上限（请求正文最大 2047 字节）。
 
 v10 d 轴诊断在该数组末尾追加第 17 项 `target_d`，v20 保留该布局。v20 q 轴诊断在前 16 列后追加四项 `hold_phase, hold_reference, hold_correction, hold_feedforward`，共 20 列。
 

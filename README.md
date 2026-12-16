@@ -2,6 +2,38 @@
 
 ESP32-S3 / DRV8316CT / MT6701（SSI + DMA）/ 22008（7 极对）的电流闭环力反馈旋钮。当前源码采用 **PWM 同步 ADC GDMA、5 kHz 电流/手感环、独立编码器任务和 SmartKnob 中心弹力与速度阻尼**。
 
+## 2026-12-16 v34 高速飞轮
+
+`dma-v34-high-speed-flywheel` 保留 `mode=16` 和原来的五项手感参数。在已验证的 22008、MT6701、7 极对、实测母线和 `ekf_ff` 配置下，拨快后按实速保持，供电允许时参考转速最高为双向 100 rad/s。普通挡位仍按 25–40 rad/s 渐退。高速切换时会清掉旧手感指令。
+
+使用前看 `status.frictionless.max_hold_speed`。实测母线约 11.55 V 时约为 63 rad/s。超过可保持范围后会卸力滑降，回到范围内再按当时转速接管。齿槽补偿在 25 rad/s 退出，速度保持和手势识别继续工作。实际验收范围、供电条件和复测命令见[高速飞轮验证记录](docs/flywheel-v34.md)及[协议字段](docs/protocol.md#v34-模式-16-高速飞轮)。
+
+当前空载台架通过 ±10、±25、±40 rad/s 双向各两轮，每轮保持 10 秒。首次 +60 rad/s 测试触发电压余量保护，未计通过。±100 rad/s 已在 18 V 供电模型中通过闭环仿真，仍待有足够实测余量的台架验证。
+
+## 2026-12-16 v33 模式 16 飞轮
+
+`dma-v33-flywheel` 改进了无摩擦模式。慢拨时按实际位移逐步助力，拨快后取实测速度滑行。轻触改速时先减弱保持力，确认新速度后再接管。按停和反向会清掉旧目标。没有触摸传感器，固件由编码器运动和纠偏电流估计手势。
+
+**使用方法**　选择模式 16 并使能。建议先确认 `cogging.valid=true`、全局齿槽开关已打开且 `mode_mask` 包含第 16 位。已有合格表时，可在停机状态运行 `python tools/cogging.py --port COM8 configure --enabled on`，该命令只改 RAM。模式 16 只在运动中补偿，静止时保持零目标电流。关闭齿槽补偿仍可使用飞轮，低速起伏会更明显。
+
+详见[模式 16 的设置与实测](docs/flywheel-20261216.md)和[遥测与诊断协议](docs/protocol.md#v33-模式-16-飞轮)。下文各版本的实测范围对应各自的历史固件。
+
+## 2026-12-16 v32 齿槽补偿
+
+`dma-v32-cogging` 增加独立的空载标定。电角度校准通过后，电机按两个速度双向闭环旋转，按机械绝对角度记录目标 Iq，并用实测 Iq 检查跟踪。固件对正反向结果等权平均，去掉直流分量，生成 512 点环形表，再以另一转速双向验证。验证通过后才能启用。17 个模式共用这张表，支持选择模式、增益、额外电流上限和静止补偿。全局开关和静止补偿默认关闭。
+
+固定底座并确保转子空载、可自由转动。用安装了 pyserial 的 Python 执行下列命令。若 `status` 已显示 `cogging.valid=true`，且电机与编码器的相对位置未变，可跳过标定。第二条命令会驱动电机，通常约三分钟，有续扫时最多五分钟。配置和标定结果先写入 RAM，停机后的 `save` 将当前配置和合格表一起保存。重启后以 `cogging.valid` 确认表已载入，此时本次启动的 `cogging_report.stage` 为 `not_run`。
+
+```powershell
+python tools/cogging.py --port COM8 status
+python tools/cogging.py --port COM8 calibrate --output build/cogging-run.json
+python tools/cogging.py --port COM8 export --output build/cogging-table.csv
+python tools/cogging.py --port COM8 configure --enabled on --static off --modes all --gain 0.5 --limit-ma 30
+python tools/knobctl.py --port COM8 save
+```
+
+模式 0–15 静止时也需要补偿可使用 `--static on`，停稳后可能仍有保持电流。用 `--enabled off` 关闭补偿，`disable` 关断电机。命令、字段和质量门槛见 [v32 齿槽补偿协议](docs/protocol.md#v32-齿槽补偿)。[COM8 空载实测](docs/cogging-20261216.md)记录了机械角电流表、双向速度误差和挡位、开关与弹簧的回程表现。
+
 ## 2026-12-14 v31 强挡、开关与电流观测
 
 `dma-v31-capture` 在默认 `ekf_ff` 路径上，使用实际编码器读数确认换挡，平滑建立新挡的吸力。挡内轻微反复换向时，控制器保留平均保持力，衰减电流的交变分量，并单独补回速度阻尼。窄挡、高刚度、越过末挡和高速回程各有独立限幅。限幅考虑实测母线电压和本机绕组，保留已保存的挡距、切换点、强度及电流限制。

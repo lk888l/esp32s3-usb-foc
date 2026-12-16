@@ -41,8 +41,15 @@ public:
         return r;
     }
     void reset() { *this = {}; }
+    // A live haptic edit invalidates the past current commands, but the
+    // motor did not stop. Recharging the slow EMF term on top of the PI's
+    // transferred bias would accelerate a spinning rotor even at zero Iq.
+    void reset_targets() {
+        t1_ = t2_ = t3_ = edge1_ = edge2_ = {};
+        mean_q_ = transient_q_ = 0;
+    }
     KNOB_IRAM Dq step(Dq target, float kp, bool tracked = true);
-    KNOB_IRAM float back_emf(float omega_e, float dt);
+    KNOB_IRAM float back_emf(float omega_e, float dt, bool flywheel = false);
     float emf_release() const { return emf_release_; }
     // Transient q-axis feedback for the next haptic update, before
     // converting to mechanical sign. Never added to the current setpoint.
@@ -50,7 +57,7 @@ public:
 private:
     Dq t1_{}, t2_{}, t3_{};
     float emf_ = 0, emf_release_ = 0;
-    float mean_q_ = 0, transient_q_ = 0;
+    float mean_q_ = 0, transient_q_ = 0, fast_emf_ = 0;
     Dq edge1_{}, edge2_{};
 };
 
@@ -105,11 +112,12 @@ public:
     static constexpr float nominal_resistance = 8.9f;  // ohms, includes driver
     static constexpr float inductance = .0012f;       // H, isotropic approximation
     static constexpr float flux = .0064f;             // V s per electrical radian
+    static constexpr float flywheel_speed_limit = 840.f; // electrical rad/s
     static constexpr float min_resistance = 7.2f, max_resistance = 10.8f;
     static constexpr unsigned half_period = 2000;
     KNOB_IRAM void reset();
     KNOB_IRAM void set_noise(const std::array<float, 3>& sigma);
-    KNOB_IRAM CurrentEstimate step(const CurrentFrame& frame);
+    KNOB_IRAM CurrentEstimate step(const CurrentFrame& frame, bool flywheel = false);
 
 private:
     struct Covariance {
@@ -122,7 +130,8 @@ private:
     KNOB_IRAM void reject_weak(const CurrentFrame& frame, CurrentEstimate& estimate);
     KNOB_IRAM void remember(const CurrentFrame& frame);
     KNOB_IRAM void predict(CarrierCompare pwm, float bus, Vector emf, float b,
-                           float process_noise, bool learn, bool burst);
+                           float process_noise, bool learn, bool burst,
+                           float previous_angle = 0, float angle_step = 0);
     KNOB_IRAM Update correct(uint8_t phase, float amps, float& innovation, bool& downweighted);
     KNOB_IRAM void observe_residuals(const CurrentFrame& frame, const std::array<float, 2>& residual,
                                      float excitation);

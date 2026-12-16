@@ -73,11 +73,11 @@ float WindingFeedforward::reversal_damping() const {
     return std::clamp(.75f * transient_q_, -.05f, .05f);
 }
 
-float WindingFeedforward::back_emf(float omega_e, float dt) {
+float WindingFeedforward::back_emf(float omega_e, float dt, bool flywheel) {
     // Compensate only slow speed changes. Keep passive electrical damping
     // at the 15-32 Hz ripple measured in both directions on the 22008.
     emf_release_ = 0;
-    if (!std::isfinite(omega_e) || !std::isfinite(dt) || dt <= 0) return emf_ = 0;
+    if (!std::isfinite(omega_e) || !std::isfinite(dt) || dt <= 0) return fast_emf_ = emf_ = 0;
     const float target = std::clamp(.6f * CurrentObserver::flux * omega_e, -.6f, .6f);
     // Keep the slow attack. During a fast stop the old polarity can
     // otherwise persist for tens of ms, opposing the requested return
@@ -93,7 +93,18 @@ float WindingFeedforward::back_emf(float omega_e, float dt) {
     // on rapid deceleration. The ordinary slow filter cannot drain it.
     emf_release_ = std::clamp(drop, -.025f, .025f);
     emf_ += alpha * (target - emf_) - drop;
-    return emf_;
+    if (!flywheel) { fast_emf_ = 0; return emf_; }
+    // At 100 mechanical rad/s the back EMF alone is about 4.48 V. Keep
+    // low-speed damping, adding just the excess over a smooth knee near
+    // 17 rad/s. A short filter rejects encoder steps during acceleration;
+    // never carry its old polarity or excess into a stop or reversal.
+    const float e = CurrentObserver::flux * std::clamp(omega_e,
+        -CurrentObserver::flywheel_speed_limit, CurrentObserver::flywheel_speed_limit);
+    if (fast_emf_ * e <= 0 || std::abs(e) < std::abs(fast_emf_)) fast_emf_ = e;
+    else fast_emf_ += dt / (.0015f + dt) * (e - fast_emf_);
+    const float excess_v = std::max(0.f, std::abs(fast_emf_) - .675f);
+    const float lift = excess_v < .25f ? 2.f * excess_v * excess_v : excess_v - .125f;
+    return emf_ + std::copysign(lift, fast_emf_);
 }
 
 LowDriveFeedback::Result LowDriveFeedback::step(const CurrentEstimate& estimate, float kp,
@@ -219,7 +230,8 @@ void CurrentObserver::seed(const CurrentFrame& f) {
 }
 
 void CurrentObserver::predict(CarrierCompare pwm, float bus, Vector emf, float b,
-                              float process_noise, bool learn, bool burst) {
+                              float process_noise, bool learn, bool burst,
+                              float previous_angle, float angle_step) {
     // Trapezoidal integration of L di/dt = v - e - R i. The bilinear
     // resistance term makes the process nonlinear. The exact derivatives
     // of this discrete map form F = [a,0,da; 0,a,db; 0,0,1].
@@ -233,8 +245,19 @@ void CurrentObserver::predict(CarrierCompare pwm, float bus, Vector emf, float b
         const float scale = (k == 2 ? bus : bus_) * (1.0f / half_period);
         const float va = (int(u.b) + u.c - 2 * int(u.a)) * (scale * (1.0f / 3));
         const float vb = (int(u.c) - u.b) * (scale * inv_sqrt3);
-        const float next_a = decay * alpha_ + b * (va - emf.a);
-        const float next_b = decay * beta_ + b * (vb - emf.b);
+        auto motor = emf;
+        if (angle_step != 0) {
+            // Rotate the rotor EMF back to each carrier midpoint. The
+            // disturbance estimate is in stationary alpha/beta coordinates.
+            // |angle| < 0.14 rad even at the extended limit and max skew.
+            const float a2 = previous_angle * previous_angle;
+            const float c = 1.f - .5f * a2;
+            const float s = previous_angle * (1.f - a2 / 6.f);
+            motor = {c * emf.a + s * emf.b, c * emf.b - s * emf.a};
+            previous_angle -= angle_step;
+        }
+        const float next_a = decay * alpha_ + b * (va - (motor.a - disturbance_.a));
+        const float next_b = decay * beta_ + b * (vb - (motor.b - disturbance_.b));
         if (learn) {
             da = decay * da - .5f * b * (alpha_ + next_a);
             db = decay * db - .5f * b * (beta_ + next_b);
@@ -347,12 +370,13 @@ bool CurrentObserver::healthy() const {
         minor > 0 && determinant > 0;
 }
 
-CurrentEstimate CurrentObserver::step(const CurrentFrame& f) {
+CurrentEstimate CurrentObserver::step(const CurrentFrame& f, bool flywheel) {
     CurrentEstimate out{};
     const float norm = f.rotor.c * f.rotor.c + f.rotor.s * f.rotor.s;
     if (f.phase[0] >= 3 || f.phase[1] >= 3 || f.phase[0] == f.phase[1] ||
         !(std::abs(f.amps[0]) < absolute_current_trip && std::abs(f.amps[1]) < absolute_current_trip) ||
-        !(f.bus >= 4.5f && f.bus <= 30.0f && std::abs(f.omega_e) <= 600.0f) ||
+        !(f.bus >= 4.5f && f.bus <= 30.0f &&
+          std::abs(f.omega_e) <= (flywheel ? flywheel_speed_limit : 600.0f)) ||
         !(norm > .999f && norm < 1.001f) || f.skew_us < 45 || f.skew_us > 55 ||
         !valid_compare(f.before) || !valid_compare(f.pair) || !valid_compare(f.tail)) {
         reset();
@@ -390,7 +414,7 @@ CurrentEstimate CurrentObserver::step(const CurrentFrame& f) {
     const bool learn = previous_pair_good_ && i2 > .09f * .09f && i2 < .65f * .65f && std::abs(f.omega_e) < 15;
     if (!learn) p_.ar = p_.br = 0;
     const float e = flux * f.omega_e;
-    const Vector emf{-e * f.rotor.s - disturbance_.a, e * f.rotor.c - disturbance_.b};
+    const Vector emf{-e * f.rotor.s, e * f.rotor.c};
     const float dt = elapsed * (1.0e-6f / 3);
     // R cannot change until correction. Share b across the unobserved carriers.
     const float b = dt / (inductance + .5f * dt * resistance_);
@@ -406,7 +430,9 @@ CurrentEstimate CurrentObserver::step(const CurrentFrame& f) {
 
     // Four carriers per burst. The previous pair, tail and the new
     // pre-TEZ compare cover the interval to the first ADC reading.
-    predict(f.before, f.bus, emf, b, process_noise, learn, true);
+    const float spin = flywheel && std::abs(f.omega_e) > 105.f ? f.omega_e : 0;
+    predict(f.before, f.bus, emf, b, process_noise, learn, true,
+            spin * (2.5f * dt + (f.skew_us / 2) * 1e-6f), spin * dt);
     const auto first_update = correct(f.phase[0], f.amps[0], out.residual[0], out.downweighted);
     auto second_update = Update::invalid;
     if (first_update != Update::invalid) {

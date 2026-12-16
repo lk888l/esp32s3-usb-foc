@@ -38,6 +38,13 @@ void expect_rejected(const cJSON* patch, const char* message) {
 void roundtrip_and_patch() {
     const auto defaults = knob::default_reference_modes();
     auto encoded = own(knob::encode_reference_modes(defaults));
+    auto compact = own(knob::compact_reference_modes(defaults));
+    char* original = cJSON_PrintUnformatted(encoded.get());
+    char* serialized = cJSON_PrintUnformatted(compact.get());
+    check(original && serialized && !std::strcmp(original, serialized),
+          "compacting the reference bank preserves its exact wire representation");
+    cJSON_free(original);
+    cJSON_free(serialized);
     check(cJSON_GetArraySize(encoded.get()) == knob::reference_config_count, "encoder must include twelve independently keyed modes");
     auto decoded = defaults;
     for (auto& config : decoded) config.strength = 99;
@@ -190,7 +197,7 @@ void allocation_failure() {
     for (size_t failure = 1; failure < 1000; ++failure) {
         allocation_call = live_allocations = 0; fail_allocation = failure;
         auto installed = hooks; cJSON_InitHooks(&installed);
-        cJSON* bank = knob::encode_reference_modes(defaults);
+        cJSON* bank = knob::compact_reference_modes(defaults);
         if (allocation_call < fail_allocation) {
             check(bank != nullptr, "encoder succeeds when all allocations succeed");
             all_sites_covered = true;

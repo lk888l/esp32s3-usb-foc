@@ -1,5 +1,6 @@
 #pragma once
 #include "control.hpp"
+#include "flywheel.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -33,20 +34,40 @@ private:
     float current_ = 0, origin_ = 0, excursion_ = 0;
 };
 enum class DiagnosticAxis { q, d };
-enum class DiagnosticProfile { normal, step, release, travel };
+enum class DiagnosticProfile { normal, step, release, travel, flick, touch, compensated, high_speed_flick };
 struct DiagnosticPlan {
     Mode mode = Mode::detents;
     float velocity = 50, current = .15f;
     int drive_us = 300000, observe_us = 2000000;
     DiagnosticAxis axis = DiagnosticAxis::q;
     DiagnosticProfile profile = DiagnosticProfile::normal;
-    float travel_rad = 0;
+    float travel_rad = 0, touch_velocity = 0;
+    bool high_speed() const { return profile == DiagnosticProfile::high_speed_flick; }
+    bool fingertip() const { return profile == DiagnosticProfile::flick || profile == DiagnosticProfile::touch || high_speed(); }
+    bool handoff_trace() const {
+        return profile == DiagnosticProfile::step || profile == DiagnosticProfile::release ||
+               profile == DiagnosticProfile::travel;
+    }
 };
+constexpr int touch_start_us = 600000;
 inline bool valid_diagnostic_plan(const DiagnosticPlan& plan, float current_limit) {
     if (static_cast<int>(plan.mode) < 0 || static_cast<int>(plan.mode) >= mode_count ||
         !std::isfinite(plan.current) || !std::isfinite(plan.velocity) ||
         !std::isfinite(current_limit)) return false;
     if (plan.profile == DiagnosticProfile::release && plan.axis != DiagnosticAxis::q) return false;
+    if (plan.high_speed())
+        return plan.axis == DiagnosticAxis::q && plan.mode == Mode::frictionless &&
+            std::abs(plan.velocity) >= 10 && std::abs(plan.velocity) <= FlywheelEnvelope::maximum_speed &&
+            plan.current >= .02f && plan.current <= .12f && plan.current <= current_limit &&
+            plan.drive_us >= 250000 && plan.drive_us <= 1200000 &&
+            plan.observe_us >= 500000 && plan.observe_us <= 10000000;
+    if (plan.profile == DiagnosticProfile::touch &&
+        (!std::isfinite(plan.touch_velocity) || std::abs(plan.touch_velocity) > 12 ||
+         plan.drive_us < touch_start_us + 50000)) return false;
+    if ((plan.fingertip() || plan.profile == DiagnosticProfile::compensated) &&
+        (plan.axis != DiagnosticAxis::q || plan.mode != Mode::frictionless ||
+         std::abs(plan.velocity) > 12 || plan.current > .12f ||
+         plan.current > current_limit || plan.drive_us > 1200000)) return false;
     if (plan.profile == DiagnosticProfile::travel &&
         (plan.axis != DiagnosticAxis::q || !(plan.travel_rad >= .005f && plan.travel_rad <= 1.2f) ||
          plan.current > .12f || std::abs(plan.velocity) > 12 || plan.drive_us > 600000)) return false;
@@ -57,9 +78,53 @@ inline bool valid_diagnostic_plan(const DiagnosticPlan& plan, float current_limi
             plan.drive_us >= 50000 && plan.drive_us <= 30000000 &&
             plan.observe_us >= 100000 && plan.observe_us <= 1000000;
     return plan.axis == DiagnosticAxis::q && plan.current >= .02f && plan.current <= .25f &&
-        std::abs(plan.velocity) >= 1 && std::abs(plan.velocity) <= 60 &&
+          std::abs(plan.velocity) >= (plan.profile == DiagnosticProfile::flick ? .3f : 1.f) &&
+          std::abs(plan.velocity) <= 60 &&
         plan.drive_us >= 50000 && plan.drive_us <= 3000000 &&
         plan.observe_us >= 500000 && plan.observe_us <= 10000000;
+}
+// A moving spring and dashpot emulate a fingertip. Use the same finite
+// trajectory for each run. The controller does not get the release time,
+// drive velocity or a signal to bypass its normal acquisition.
+KNOB_IRAM inline float diagnostic_flick(const DiagnosticPlan& plan, int64_t elapsed_us,
+                                       float displacement, float velocity, float haptics) {
+    if (elapsed_us < 0 || elapsed_us >= plan.drive_us) return haptics;
+    // In touch tests, coast freely between launch and contact. The caller
+    // rebases displacement at contact, so the finger starts at the rotor.
+    const bool touch = plan.profile == DiagnosticProfile::touch && elapsed_us >= 300000;
+    if (touch && elapsed_us < touch_start_us) return haptics;
+    const float t = float(touch ? elapsed_us - touch_start_us : elapsed_us) * 1e-6f;
+    const float rise = plan.high_speed() ? .250f : .060f;
+    const float ramp = std::min(1.f, t / rise);
+    if (plan.high_speed()) {
+        // The integral of smoothstep is x^3 - x^4/2. Speed and acceleration
+        // are continuous at both ends, so the spring need not pay off a
+        // position lag during the flywheel's first two steady windows.
+        const float speed = plan.velocity * (ramp * ramp * (3.f - 2.f * ramp));
+        const float position = plan.velocity * (t < rise ?
+            t * ramp * ramp * (1.f - .5f * ramp) : t - .5f * rise);
+        const float acceleration = plan.velocity / rise * (6.f * ramp * (1.f - ramp));
+        // Inertial feedforward is limited to 36 mA at 100 rad/s, inside
+        // the shared finger budget. No trajectory data enters the hold.
+        const float effort = 1.5f * (position - displacement) + .018f * (speed - velocity) +
+            .000060f * acceleration;
+        return std::clamp(haptics + std::clamp(effort, -plan.current, plan.current), -plan.current, plan.current);
+    }
+    const float speed = touch ? plan.touch_velocity : plan.velocity * ramp;
+    const float position = touch ? speed * t : plan.velocity * (t < rise ? .5f * ramp * t : t - .5f * rise);
+    const float effort = .85f * (position - displacement) + .015f * (speed - velocity);
+    return std::clamp(haptics + std::clamp(effort, -plan.current, plan.current), -plan.current, plan.current);
+}
+// Independent of trace decimation and the USB supervisor's polling period.
+KNOB_IRAM inline const char* diagnostic_speed_guard(const DiagnosticPlan& plan, float velocity,
+                                                    float fast, float available) {
+    if (!plan.high_speed())
+        return std::abs(velocity) > 75 ? "diagnostic_speed_guard" : nullptr;
+    const float requested = std::abs(plan.velocity);
+    if (!(std::abs(velocity) <= requested + 10 && std::abs(fast) <= requested + 10))
+        return "diagnostic_speed_guard";
+    if (!(available >= requested)) return "diagnostic_voltage_margin";
+    return nullptr;
 }
 // A low-current nudge ends at the requested mechanical displacement. The
 // original time limit remains an upper bound, even if the rotor never moves.
@@ -155,6 +220,33 @@ struct DiagnosticSummary {
     uint32_t muted_samples = 0;
     float peak_speed = 0, peak_current = 0;
 #if CONFIG_KNOB_CURRENT_TRACE
+    // Check every release frame, including the gaps between saved samples.
+    uint32_t tracking_samples = 0, saturated_samples = 0, limited_samples = 0;
+    bool lost_hold = false;
+    float release_reference = 0, speed_sum = 0, squared_error = 0;
+    // A short dip can disappear before the next USB poll or saved trace
+    // row. Retain the actual supply reading used by the speed guard.
+    int min_bus_us = -1;
+    float min_bus_voltage = 0, min_hold_speed = 0;
+    KNOB_IRAM void observe_bus(int64_t elapsed_us, float bus, float capacity) {
+        if (min_bus_us < 0 || bus < min_bus_voltage) {
+            min_bus_us = static_cast<int>(elapsed_us);
+            min_bus_voltage = bus;
+            min_hold_speed = capacity;
+        }
+    }
+    KNOB_IRAM void observe_hold(int phase, float reference, float speed) {
+        if (phase != 2 || reference == 0) {
+            if (tracking_samples || phase != 4) lost_hold = true;
+            return;
+        }
+        if (!tracking_samples) release_reference = reference;
+        if (reference != release_reference) lost_hold = true;
+        const float error = speed - release_reference;
+        ++tracking_samples;
+        speed_sum += error;
+        squared_error += error * error;
+    }
     int travel_handoff_us = 0;
     DiagnosticTail tail{};
 #endif

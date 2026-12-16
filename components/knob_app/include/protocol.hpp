@@ -1,6 +1,8 @@
 #pragma once
 #include "control.hpp"
 #include "current_observer.hpp"
+#include "flywheel.hpp"
+#include "cogging.hpp"
 #include "frictionless.hpp"
 #include "reference_modes.hpp"
 #include "bus_voltage.hpp"
@@ -13,7 +15,7 @@
 #include "diagnostics.hpp"
 #endif
 namespace knob {
-enum class Op { status, configure, observer, calibrate, enable, disable, clear, zero, pulse, save,
+enum class Op { status, configure, observer, calibrate, calibrate_cogging, cogging_read, enable, disable, clear, zero, pulse, save,
     wheel_enable, wheel_disable, wheel_configure,
     restart_sampling // Internal console request after NVS writes; never decoded from JSON.
 #if CONFIG_KNOB_DIAGNOSTICS
@@ -26,6 +28,9 @@ struct Request {
     int id = 0; Op op = Op::status; Config config{}; bool renew_lease = true;
     FrictionlessConfig frictionless_config{};
     bool frictionless_update = false;
+    CoggingConfig cogging_config{};
+    bool cogging_update = false;
+    unsigned cogging_offset = 0;
     ReferenceModeBank reference_modes{};
     uint16_t reference_update_mask = 0;
     bool reference_defaults = false;
@@ -75,9 +80,18 @@ struct Snapshot {
     FrictionlessConfig frictionless_config{};
     int frictionless_phase = 0;
     float frictionless_reference = 0, frictionless_correction = 0, frictionless_feedforward = 0;
+    float frictionless_feedback_weight = 0, frictionless_map_weight = 0;
+    bool frictionless_unloading = false;
+    bool flywheel_supported = false;
+    FlywheelLimits flywheel{};
     Calibration calibration{};
     CalibrationQuality calibration_quality{};
     CalibrationReport calibration_report{};
+    CoggingConfig cogging_config{};
+    CoggingQuality cogging_quality{};
+    CoggingReport cogging_report{};
+    bool cogging_valid = false, cogging_active = false;
+    float cogging_current = 0;
     std::array<float, 3> offset_noise_a{}, offset_sem_a{}, offset_drift_a{};
     State state = State::idle;
     State fault_from = State::idle;
@@ -162,6 +176,10 @@ struct Snapshot {
 struct Reply {
     const char* error = nullptr; Snapshot snapshot{}; int request_id = -1;
     bool reference_defaults = false;
+    // Only set for cogging_read. Accepted data is immutable until the next
+    // console-initiated calibration, and never copied into ordinary snapshots.
+    const CoggingTable* cogging_table = nullptr;
+    unsigned cogging_offset = 0;
 #if CONFIG_KNOB_DIAGNOSTICS
     std::array<DiagnosticSample, 4> diagnostic_samples{};
     int diagnostic_offset = 0, diagnostic_count = 0;
@@ -169,6 +187,6 @@ struct Reply {
 };
 const char* decode_request(const char* line, Request& request);
 cJSON* encode_reply(int id, const Reply& reply);
-bool load_settings(Config& config, Calibration& calibration, CalibrationQuality& quality, FrictionlessConfig& frictionless, ReferenceModeBank& reference_modes);
-bool save_settings(const Config& config, const Calibration& calibration, const CalibrationQuality& quality, const FrictionlessConfig& frictionless, const ReferenceModeBank& reference_modes);
+bool load_settings(Snapshot& state, CoggingTable& table);
+bool save_settings(const Snapshot& state, const CoggingTable& table);
 }

@@ -171,6 +171,12 @@ def main():
                     progress["calibration_report"] = response["calibration_report"]
                 if args.op == "enable" and "current_observer" in response:
                     progress["current_observer"] = response["current_observer"]
+                if args.op == "enable" and response.get("config", {}).get("mode") == 16:
+                    # Show the measured release and the live supply ceiling
+                    # together during a manual turn. Older firmware has fewer fields.
+                    for key in ("uptime_ms", "velocity", "target", "bus_voltage", "frictionless"):
+                        if key in response:
+                            progress[key] = response[key]
                 print(json.dumps(progress))
                 if response["state"] == "fault":
                     raise RuntimeError(response["fault"])

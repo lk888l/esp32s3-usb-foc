@@ -1,0 +1,17 @@
+# The 5 kHz loop runs while USB emits large status replies. Keep the libm
+# callees of the IRAM haptics and angle code off the flash cache as well.
+[mapping:knob_math]
+archive:
+    if LIBC_NEWLIB_NANO_FORMAT = y:
+        libm_nano.a
+    else:
+        libm.a
+entries:
+    libm_a-wf_exp (noflash)
+    libm_a-ef_exp (noflash)
+    libm_a-sf_finite (noflash)
+    libm_a-sf_fmin (noflash)
+    libm_a-sf_fmax (noflash)
+    libm_a-sf_fpclassify (noflash)
+    libm_a-sf_floor (noflash)
+    libm_a-wf_sqrt (noflash)

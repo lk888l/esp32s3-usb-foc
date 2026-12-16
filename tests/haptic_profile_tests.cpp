@@ -522,6 +522,30 @@ static void sustained_load_reversal() {
         }
     }
 }
+static void spring_reversal_at_center() {
+    Config c;
+    c.mode = Mode::spring;
+    c.strength = 20;
+    Haptics spring;
+    spring.reset(0);
+    DetentResponse r;
+    r.shaped = true;
+    r.spring_limit = .45f;
+    r.positive_speed = 1;
+    assert(near(spring.step(c, .005f, 0, r), -.1f)); // one-way return
+    r.negative_speed = 1;
+    assert(near(spring.step(c, .005f, 0, r), -.0275f));
+    assert(near(spring.step(c, -.005f, 0, r), .0275f));
+    assert(near(spring.step(c, 0, 0, r), 0));
+    assert(near(spring.step(c, .06f, 0, r),
+                endstop_current(.06f, 0, c.width, c.strength, .04f, .04f, r)));
+    assert(near(spring.step(c, .005f, 0), -.1f)); // no change to raw control
+    spring.step(c, .005f, 0, r);
+    r.positive_speed = r.negative_speed = 0;
+    for (int i = 0; i < 1500; ++i) spring.step(c, .005f, 0, r);
+    assert(near(spring.step(c, .005f, 0, r), -.1f));
+    assert(spring.position() == 0);
+}
 static void quiet_output_and_immediate_targets() {
     Config elastic; elastic.mode = Mode::spring; elastic.damping = .003f;
     Haptics spring; spring.reset(0);
@@ -562,6 +586,7 @@ int main() {
     terminal_detent_stiffness();
     capture_cannot_hold_a_reversed_or_zero_request();
     sustained_load_reversal();
+    spring_reversal_at_center();
     quiet_output_and_immediate_targets();
     std::cout << "PASS: center-based detent snap, strict multi-step thresholds, hysteresis, continuous ramps, damping, passive detents, endstops and immediate current targets.\n";
 }

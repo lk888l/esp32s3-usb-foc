@@ -2,8 +2,9 @@
 #include "control.hpp"
 
 namespace knob {
+struct FlywheelLimits;
 // Adapted from m5-rollercan_smart-knob/MyFile/{inc,src}/frictionless_hold.*.
-// The reference's motor-specific angle map and inertia estimate are omitted.
+// The mechanical-angle correction is supplied independently by CoggingCompensator.
 // Current is in amperes; viscous loss is A/(rad/s); scale is dimensionless.
 struct FrictionlessConfig {
     float friction = 0.022f;
@@ -22,7 +23,7 @@ typedef enum {
     FRICTIONLESS_HOLD_ACQUIRE
 } FrictionlessHoldPhase;
 
-typedef struct {
+struct FrictionlessHoldConfig {
     float kp_a_per_rad_s;
     float ki_a_per_rad;
     /* Extra assistance above the loss feedforward, and opposing current.
@@ -35,16 +36,9 @@ typedef struct {
     float gesture_acceleration_rad_s2;
     float gesture_delta_rad_s;
     float gesture_confirm_s;
-    float capture_quiet_acceleration_rad_s2;
-    float capture_quiet_s;
-    float capture_max_s;
     float gesture_arm_error_rad_s;
     float gesture_arm_s;
     float restart_delay_s;
-    float startup_acquire_min_s;
-    float startup_acquire_max_s;
-    float startup_quiet_acceleration_rad_s2;
-    float startup_quiet_s;
     float startup_trend_tau_s;
     float clutch_error_rad_s;
     float clutch_current_a;
@@ -52,7 +46,10 @@ typedef struct {
     float clutch_fast_current_a;
     float clutch_fast_confirm_s;
     float clutch_current_tau_s;
-} FrictionlessHoldConfig;
+    float unload_limit;
+    float max_hold_speed = 0; // zero selects the legacy caller's external gate
+    bool freeze = false;
+};
 
 /* Public state also supplies a debugger/telemetry snapshot. The reference is
    immutable in TRACK; it changes only on entry or a confirmed hand-motion gesture.
@@ -68,7 +65,15 @@ typedef struct {
     float acceleration_rad_s2;
     float filtered_velocity_rad_s;
     float phase_elapsed_s;
-    float quiet_elapsed_s;
+    float window_s;
+    float window_angle;
+    float previous_mean;
+    float block_min, block_max, plateau_score, launch_trend;
+    unsigned blocks;
+    float away_s, touch_error;
+    float recovery_s;
+    float unload;
+    float feedback_weight;
     float gesture_elapsed_s;
     float gesture_start_velocity_rad_s;
     float gesture_arm_elapsed_s;
@@ -80,13 +85,13 @@ typedef struct {
     float clutch_elapsed_s;
     float clutch_trend_elapsed_s;
     int8_t clutch_trend_direction;
-    float yield_deadline_s;
     float yield_bias_current_a;
     int8_t direction;
     int8_t gesture_direction;
     bool velocity_initialized;
     bool control_active;
     bool gesture_ready;
+    bool fast_windows;
 } FrictionlessHoldState;
 
 KNOB_IRAM FrictionlessHoldConfig frictionless_hold_default_config(void);
@@ -107,13 +112,19 @@ KNOB_IRAM float frictionless_hold_step(FrictionlessHoldState *state,
                             float feedforward_a,
                             float current_limit_a,
                             float dt_s,
-                            bool enabled);
+                            bool enabled, float ripple_residual_a = 0);
 
 
 } // namespace frictionless_detail
 class Frictionless {
 public:
     KNOB_IRAM void reset();
+    // Call once per fresh encoder frame, never for a predicted position or
+    // once per ADC sample. A 32-bit microsecond timestamp may wrap.
+    KNOB_IRAM void observe_angle(float wrapped, uint32_t timestamp_us, float angle_current = 0);
+    // Do not interpret a current-feedback interruption as hand pressure.
+    // The separate angle stop/reversal gate remains live during recovery.
+    KNOB_IRAM void missed_feedback();
     // Input is encoder velocity in sensor coordinates. Invalid input, >2 ms
     // time gaps clear every stored torque/goal. A zero available-current
     // budget mutes output and freezes the hold goal/integral for at most
@@ -121,16 +132,35 @@ public:
     // drive_override observes motion but returns zero; releasing it captures
     // the actual filtered speed instead of a diagnostic requested speed.
     KNOB_IRAM float step(const FrictionlessConfig& config, float velocity,
-                         float dt, float current_limit, bool drive_override = false);
-    int phase() const { return static_cast<int>(hold_.phase); }
+                         float dt, float current_limit, bool drive_override = false,
+                         float map_weight = 0, float ripple_residual = 0,
+                         const FlywheelLimits* limits = nullptr);
+    int phase() const {
+        // Slow hand motion has loss assistance but no captured reference.
+        if (armed_ && hold_.phase == frictionless_detail::FRICTIONLESS_HOLD_REST)
+            return frictionless_detail::FRICTIONLESS_HOLD_ACQUIRE;
+        return static_cast<int>(hold_.phase);
+    }
     float reference() const { return hold_.reference_velocity_rad_s; }
     float correction() const { return hold_.correction_current_a; }
     float feedforward() const { return feedforward_; }
     float velocity() const { return velocity_; }
+    bool armed() const { return armed_; }
+    bool opposing_only() const { return armed_ && recoil_s_ > 0; }
+    float feedback_weight() const { return hold_.feedback_weight * (1 - hold_.unload); }
+    bool unloading() const { return hold_.unload > 0 || hold_.phase == frictionless_detail::FRICTIONLESS_HOLD_YIELD; }
 private:
+    static constexpr float recoil_threshold = .005f; // A, signed table at release
+    struct Motion {
+        uint32_t begin_us = 0;
+        float origin = 0, previous_delta = 0;
+        int direction = 0;
+        bool observed = false;
+        float start_load = 0, last_load = 0;
+    } motion_;
     frictionless_detail::FrictionlessHoldState hold_{};
-    float velocity_ = 0, feedforward_ = 0, arm_s_ = 0, restart_s_ = 0;
-    float zero_budget_s_ = 0;
+    float velocity_ = 0, launch_velocity_ = 0, feedforward_ = 0, arm_s_ = 0, restart_s_ = 0;
+    float zero_budget_s_ = 0, recoil_s_ = 0;
     int direction_ = 0;
     bool initialized_ = false, armed_ = false;
 };

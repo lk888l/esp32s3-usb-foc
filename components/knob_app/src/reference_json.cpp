@@ -102,4 +102,14 @@ cJSON* encode_reference_modes(const ReferenceModeBank& modes) {
     }
     return bank;
 }
+cJSON* compact_reference_modes(const ReferenceModeBank& modes) {
+    cJSON* bank = encode_reference_modes(modes);
+    if (!bank) return nullptr;
+    char* text = cJSON_PrintBuffered(bank, 5 * 1024, false);
+    cJSON_Delete(bank);
+    // The raw value is produced exclusively by cJSON from the typed bank.
+    cJSON* result = text ? cJSON_CreateRaw(text) : nullptr;
+    cJSON_free(text);
+    return result;
+}
 }
